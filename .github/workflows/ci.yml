@@ -1,37 +1,66 @@
-# Runs the same release gate as release.yml on every pull request
+# Runs the same release gate as release.yml on every ready pull request
 # that touches the app or the package, on the release runner (Linux, Node 24),
 # so a failure shows up before a tag is pushed. It never publishes.
+#
+# The check name `release-check` always reports: draft PRs skip it, and
+# docs-only PRs (no file matching the app/package patterns in job `changes`)
+# skip it, so a required `release-check` never blocks on a pending check.
 name: ci
 
 on:
   pull_request:
-    paths:
-      - 'packages/mcp-server/**'
-      - 'app/**'
-      - 'lib/**'
-      - 'public/**'
-      - 'proxy.ts'
-      - 'package.json'
-      - 'package-lock.json'
-      - 'tests/**'
-      - 'docs/contracts/**'
-      - 'tests/fixtures/session-share-preflight/**'
-      - 'scripts/not-514-*'
-      - 'scripts/slack-relay-smoke.js'
-      - 'instrumentation.ts'
-      - 'next.config.ts'
-      - '.github/workflows/*.yml'
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  changes:
+    # Cheap path filter (no checkout, no third-party action). It replaces the
+    # old workflow-level `paths:` filter, which left a required check pending
+    # forever on docs-only PRs. A file matching any pattern runs release-check.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Fail closed: an API error fails this job (and so the check).
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' > "$RUNNER_TEMP/files.txt"
+          code=false
+          while IFS= read -r file; do
+            case "$file" in
+              packages/mcp-server/*|app/*|lib/*|public/*|tests/*|docs/contracts/*|\
+              proxy.ts|package.json|package-lock.json|instrumentation.ts|next.config.ts|\
+              scripts/not-514-*|scripts/slack-relay-smoke.js|.github/workflows/*.yml)
+                echo "code change: $file"
+                code=true
+                ;;
+            esac
+          done < "$RUNNER_TEMP/files.txt"
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   release-check:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     defaults:
@@ -42,6 +71,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            packages/mcp-server/package-lock.json
       - name: Install the app's locked dependencies (repository root)
         working-directory: .
         run: npm ci --no-audit --no-fund
