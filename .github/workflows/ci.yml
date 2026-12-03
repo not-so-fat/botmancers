@@ -1,20 +1,26 @@
-# Runs the same release gate as release.yml on every ready pull request
-# that touches the app or the package, on the release runner (Linux, Node 24),
-# so a failure shows up before a tag is pushed. It never publishes.
+# Runs the same release gate as release.yml on every ready pull request and
+# every push to main that touches the app or the package, on the release
+# runner (Linux, Node 24), so a failure shows up before a tag is pushed. It
+# never publishes.
 #
 # The check name `release-check` always reports: draft PRs skip it, and
-# docs-only PRs (no file matching the app/package patterns in job `changes`)
-# skip it, so a required `release-check` never blocks on a pending check.
+# docs-only changes (no file matching the app/package patterns in job
+# `changes`) skip it, so a required `release-check` never blocks on a pending
+# check. If `changes` itself fails, release-check still runs and fails, so a
+# path-filter error can never satisfy the required check by skipping it.
 name: ci
 
 on:
+  push:
+    branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Superseded branch (main) and PR runs cancel; manual dispatches do not.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 permissions:
   contents: read
@@ -38,13 +44,31 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
         run: |
-          if [ "$EVENT" != pull_request ]; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # Fail closed: an API error fails this job (and so the check).
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' > "$RUNNER_TEMP/files.txt"
+          case "$EVENT" in
+            pull_request)
+              # Fail closed: an API error fails this job, and release-check
+              # then fails too (see its first step).
+              gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' > "$RUNNER_TEMP/files.txt"
+              ;;
+            push)
+              # Run the full gate unless the pushed range is known and
+              # complete (new branch / force push / >=300 files => full run).
+              if [ -z "$BEFORE" ] || [ "$BEFORE" = 0000000000000000000000000000000000000000 ] ||
+                 ! gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$AFTER" \
+                     --jq 'if (.status == "ahead" and (.files | length) < 300) then .files[].filename else error("full") end' \
+                     > "$RUNNER_TEMP/files.txt"; then
+                echo "code=true" | tee -a "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              ;;
+            *)
+              echo "code=true" | tee -a "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
           code=false
           while IFS= read -r file; do
             case "$file" in
@@ -60,13 +84,26 @@ jobs:
 
   release-check:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    # Skipped only when `changes` was skipped (draft PR) or succeeded with no
+    # code change. A failed/timed-out `changes` still runs this job, which then
+    # fails in its first step instead of reporting a passing skip.
+    if: >-
+      !cancelled() && needs.changes.result != 'skipped' &&
+      (needs.changes.result != 'success' || needs.changes.outputs.code == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     defaults:
       run:
         working-directory: packages/mcp-server
     steps:
+      - name: Fail closed when the path filter did not succeed
+        if: needs.changes.result != 'success'
+        working-directory: .
+        env:
+          RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "::error::path filter job 'changes' ended with '$RESULT'; failing release-check instead of skipping it"
+          exit 1
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
