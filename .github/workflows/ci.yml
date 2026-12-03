@@ -18,8 +18,11 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # Superseded branch (main) and PR runs cancel; manual dispatches do not.
+  # Push (main) and PR runs share a per-workflow/ref group, so a newer run
+  # cancels the superseded one. A manual dispatch gets its own group keyed by
+  # run_id, so no push/PR run can cancel or replace it (pending or running),
+  # and it never cancels them.
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 permissions:
