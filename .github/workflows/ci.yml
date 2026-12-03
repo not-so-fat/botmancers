@@ -44,21 +44,33 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
+          PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.event.after }}
         run: |
           case "$EVENT" in
             pull_request)
               # Fail closed: an API error fails this job, and release-check
-              # then fails too (see its first step).
-              gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' > "$RUNNER_TEMP/files.txt"
+              # then fails too (see its first step). The files API is capped
+              # (3000 files), so an incomplete list runs the full gate. Both
+              # the new and the old (renamed-from) path are matched.
+              gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
+                --jq '.[] | "F " + .filename, "P " + (.previous_filename // empty)' \
+                > "$RUNNER_TEMP/raw.txt"
+              listed=$(grep -c '^F ' "$RUNNER_TEMP/raw.txt" || true)
+              cut -c3- "$RUNNER_TEMP/raw.txt" > "$RUNNER_TEMP/files.txt"
+              if [ -z "$PR_CHANGED_FILES" ] || [ "$listed" -lt "$PR_CHANGED_FILES" ]; then
+                echo "file list incomplete ($listed of ${PR_CHANGED_FILES:-?}); running the full gate"
+                echo "code=true" | tee -a "$GITHUB_OUTPUT"
+                exit 0
+              fi
               ;;
             push)
               # Run the full gate unless the pushed range is known and
               # complete (new branch / force push / >=300 files => full run).
               if [ -z "$BEFORE" ] || [ "$BEFORE" = 0000000000000000000000000000000000000000 ] ||
                  ! gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$AFTER" \
-                     --jq 'if (.status == "ahead" and (.files | length) < 300) then .files[].filename else error("full") end' \
+                     --jq 'if (.status == "ahead" and (.files | length) < 300) then .files[] | .filename, (.previous_filename // empty) else error("full") end' \
                      > "$RUNNER_TEMP/files.txt"; then
                 echo "code=true" | tee -a "$GITHUB_OUTPUT"
                 exit 0
