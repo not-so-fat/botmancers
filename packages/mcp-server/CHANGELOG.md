@@ -7,6 +7,35 @@ versioned separately: `botmancers.mcp.v1` (frozen) and `botmancers.mcp.v2`.
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-04
+
+### Fixed
+
+- Botmancers finds Codex without configuration: it resolves the binary from
+  `BOTMANCERS_CODEX_BIN`, then `PATH`, then the macOS ChatGPT.app bundle. When a provider runtime cannot start, MCP callers get
+  `provider_unavailable` and the affected Agents report `available: false`
+  until a startup check succeeds. A missing default workspace directory is
+  diagnosed in `core.log`. The generated `core.env` documents the
+  `BOTMANCERS_*_BIN` overrides, and `botmancers status` shows the resolved
+  Codex binary (NOT-752, #185).
+- Discovered provider sessions (no Botmancers engine binding) no longer
+  advertise Ask exchange. Asking one returns `409 session_not_resumable`
+  that points to pin Ask; unknown or mismatched references still return
+  `session_not_found`. The `botmancers.mcp.v2` tool descriptions say so
+  (NOT-753, #187).
+- A Codex app-server JSON-RPC refusal keeps the failed operation, RPC code,
+  server message and bounded error data in provider diagnostics and
+  `core.log`. Public responses stay redacted (NOT-754, #186).
+
+### Changed
+
+- The packaged app leaves out build-time artifacts the server never reads
+  (`.next` trace, types, diagnostics, lock and cache, `*.nft.json`
+  manifests) and the unused `@emnapi` wasm runtime, which makes the tarball
+  smaller (NOT-651, #181).
+- The release workflow waits up to 15 minutes for npm to show a newly
+  published version (#179).
+
 ## [0.11.1] - 2026-11-20
 
 - Publish botmancers to npm from GitHub Actions with npm trusted publishing (no npm credential anywhere); releases are now tagged vX.Y.Z and get a GitHub Release
