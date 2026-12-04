@@ -25,6 +25,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PACKAGE_DIR, checkManifest, packManifest } from './check-pack.mjs';
+import { parseTestSummary } from './release-test-summary.mjs';
 
 const { PUBLISH_ARGS } = await import('./release-publish-ci.mjs');
 
@@ -192,8 +193,7 @@ step('tests', () => {
     const failing = stdout.split('\n').filter(line => /^\s*(✖|not ok)|Error|expected|actual/.test(line)).slice(0, 30);
     throw new Error(`npm test failed (${error.why})\n${(failing.length ? failing : stdout.split('\n').slice(-30)).join('\n')}`);
   }
-  const pass = /ℹ pass (\d+)/.exec(out)?.[1];
-  const fail = /ℹ fail (\d+)/.exec(out)?.[1];
+  const { pass, fail } = parseTestSummary(out);
   assert(fail === '0', `npm test reported ${fail} failure(s)`);
   return `npm test: ${pass} passed, 0 failed`;
 });
