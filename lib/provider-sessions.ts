@@ -255,7 +255,16 @@ function recordReadiness(connectionId: string, result: ProviderResult<void>): Pr
         ok: false, code: result.error.code, cause: result.error.startup?.cause ?? null, checked_at,
         reason: result.error.startup?.message ?? READINESS_REASONS[result.error.code] ?? PROVIDER_UNAVAILABLE_MESSAGE,
       };
+  const previous = readinessByConnection.get(connectionId);
   readinessByConnection.set(connectionId, readiness);
+  // One core-log line per change (never one per retry), with the
+  // provider's own diagnostic text, which no caller sees.
+  if (!result.ok && (!previous || previous.ok || previous.code !== result.error.code || previous.cause !== (result.error.startup?.cause ?? null))) {
+    const detail = String(result.error.message ?? '').replace(/[\r\n]+/g, ' ').slice(0, 300);
+    console.error('Session provider is not ready:', `connection=${connectionId} code=${result.error.code} cause=${result.error.startup?.cause ?? 'unknown'} message=${detail}`);
+  } else if (result.ok && previous && !previous.ok) {
+    console.error('Session provider is ready again:', `connection=${connectionId}`);
+  }
   return readiness;
 }
 
@@ -508,8 +517,12 @@ export async function warmAgentProvider(db: Db, agentId: string, options: { only
   } catch {
     return null;
   }
-  if (!ctx.provider.ready) return null;
   const connectionId = ctx.connection.id;
+  if (!ctx.provider.ready) {
+    // Nothing to check: no earlier answer for this connection still applies.
+    readinessByConnection.delete(connectionId);
+    return null;
+  }
   let timer: NodeJS.Timeout | null = null;
   try {
     const check = ctx.provider.ready(callContext({ deadlineAt: Date.now() + WARM_TIMEOUT_MS }))
