@@ -407,6 +407,36 @@ async function main() {
   });
   assert(replay.replayed && calls(STATE.main, 'thread/start').filter(c => typeof c.params.cwd === 'string').length === 1, 'a replayed start starts no second thread');
 
+  const refusal = 'The desktop runtime rejected this resume';
+  const resumeError = value => {
+    const state = loadState(STATE.main);
+    state.config.resumeError = value;
+    fs.writeFileSync(STATE.main, JSON.stringify(state));
+  };
+  const diagnosticLogs = [];
+  const originalError = console.error;
+  try {
+    console.error = (...args) => diagnosticLogs.push(args.join(' '));
+    for (const [key, data] of [['absent', undefined], ['long', { reason: 'policy', text: 'x'.repeat(800) + 'unlogged-tail' }]]) {
+      resumeError({ code: -32600, message: refusal, data });
+      const result = await rts.main.sendTurn({
+        provider_session_id: 'thr-parser-SECRET', prompt: 'Question', authority: 'read_only', idempotency_key: `direct-${key}`, signal: null,
+      });
+      const diagnostic = result.error?.message ?? '';
+      assert(!result.ok && result.error.code === 'invalid_input' && diagnostic.includes(`thread/resume refused (-32600): ${refusal}`)
+        && diagnostic.length < 500 && !diagnostic.includes('unlogged-tail')
+        && (data ? diagnostic.includes('[data: {"reason":"policy"') && diagnostic.endsWith('…]') : !diagnostic.includes('[data:')),
+      `provider refusal preserves the message with ${key} data`);
+      await rejects(ps.sendProviderTurn(db, dev.id, parserRef, {
+        prompt: 'Question', authority: 'read_only', idempotencyKey: `logged-${key}`, requester: owner,
+      }), 'invalid_input', 'the service still maps the refusal to a stable code');
+      assert(diagnosticLogs.at(-1)?.endsWith(diagnostic), `core log includes the full bounded refusal with ${key} data`);
+    }
+  } finally {
+    console.error = originalError;
+    resumeError(undefined);
+  }
+
   console.log('\nResume an exact pre-existing thread (read-only)');
   const resumed = await ps.sendProviderTurn(db, dev.id, parserRef, { prompt: 'Where is the parser?', authority: 'read_only', idempotencyKey: 'r1', requester: owner });
   const resume = lastCall(STATE.main, 'thread/resume').params;

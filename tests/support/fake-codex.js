@@ -218,6 +218,7 @@ function appServer() {
         return send({ id, result: { thread: threadView(created, loaded), cwd: created.cwd, sandbox: { type: params.sandbox }, approvalPolicy: params.approvalPolicy } });
       }
       case 'thread/resume':
+        if (thread && state.config.resumeError) return send({ id, error: state.config.resumeError });
         if (gone) return rpcError(id, `no rollout found for thread id ${params.threadId}`);
         loaded.add(thread.id);
         return send({ id, result: { thread: threadView(thread, loaded), cwd: thread.cwd, sandbox: { type: params.sandbox }, approvalPolicy: params.approvalPolicy } });

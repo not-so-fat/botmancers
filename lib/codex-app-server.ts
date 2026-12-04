@@ -10,6 +10,7 @@ import { spawn, type ChildProcess } from 'child_process';
 export interface RpcError {
   code: number;
   message: string;
+  data?: unknown;
 }
 
 // kind 'rpc': the server answered with an error. 'closed': the transport
@@ -177,7 +178,10 @@ export class CodexAppServerClient {
       pending.cleanup();
       if (message.error && typeof message.error === 'object') {
         const error = message.error as Partial<RpcError>;
-        pending.resolve({ ok: false, kind: 'rpc', error: { code: Number(error.code ?? -32603), message: String(error.message ?? '') } });
+        pending.resolve({
+          ok: false, kind: 'rpc',
+          error: { code: Number(error.code ?? -32603), message: String(error.message ?? ''), data: error.data },
+        });
       } else pending.resolve({ ok: true, result: message.result });
       return;
     }
