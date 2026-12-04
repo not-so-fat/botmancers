@@ -127,6 +127,74 @@ test('setup creates an owner-only home with distinct credentials and only the se
   assert.equal(mode(join(s.home, 'config/core.env')), 0o600);
 });
 
+// NOT-752: core.env names the provider executable overrides; status shows the
+// Codex executable the core will run (core.env, then the shell, override >
+// PATH > ChatGPT.app on macOS) and nothing else from the environment.
+test('setup names the provider binary overrides; status prints the resolved Codex executable', async t => {
+  const s = await sandbox(t);
+  const setup = await s.run(['setup']);
+  assert.equal(setup.code, 0, setup.stderr);
+  const coreFile = join(s.home, 'config/core.env');
+  const core = readFileSync(coreFile, 'utf8');
+  for (const name of ['BOTMANCERS_CLAUDE_BIN', 'BOTMANCERS_CODEX_BIN', 'BOTMANCERS_MUSE_BIN']) {
+    assert.match(core, new RegExp(`^#   ${name}=/absolute/path`, 'm'), `core.env documents ${name}`);
+    assert.ok(setup.stdout.includes(name), `setup output names ${name}`);
+  }
+  assert.match(core, /ChatGPT\.app bundle/);
+  assert.ok(!/^\s*BOTMANCERS_\w+_BIN=/m.test(core), 'the overrides are documented, never set');
+
+  const bin = join(s.root, 'bin');
+  mkdirSync(bin, { recursive: true });
+  const fakeCodex = join(bin, 'codex');
+  writeFileSync(fakeCodex, '#!/bin/sh\necho codex-cli 0.0.0\n');
+  chmodSync(fakeCodex, 0o755);
+  const statusLine = out => (/^ {2}codex {7}(.*)$/m.exec(out) ?? [])[1];
+
+  // Not on PATH, no override: not found, with the fix.
+  const none = await s.run(['status'], { PATH: '/nonexistent', HERMES_API_SERVER_KEY: SENTINEL_HERMES });
+  assert.match(statusLine(none.stdout) ?? '', /^not found \(set BOTMANCERS_CODEX_BIN in core\.env, or install codex on PATH/, none.stdout);
+  // On PATH.
+  const viaPath = await s.run(['status'], { PATH: `${bin}:/nonexistent`, HERMES_API_SERVER_KEY: SENTINEL_HERMES });
+  assert.equal(statusLine(viaPath.stdout), `${fakeCodex} (from PATH)`);
+  // core.env override beats PATH; the shell beats core.env.
+  const pinned = join(s.root, 'pinned-codex');
+  writeFileSync(pinned, '#!/bin/sh\n');
+  chmodSync(pinned, 0o755);
+  writeFileSync(coreFile, `${core}BOTMANCERS_CODEX_BIN=${pinned}\nHERMES_API_SERVER_KEY=${SENTINEL_HERMES}\n`);
+  const viaCoreEnv = await s.run(['status'], { PATH: `${bin}:/nonexistent` });
+  assert.equal(statusLine(viaCoreEnv.stdout), `${pinned} (from BOTMANCERS_CODEX_BIN)`);
+  const missing = join(s.root, 'no-such-codex');
+  const viaShell = await s.run(['status'], { PATH: `${bin}:/nonexistent`, BOTMANCERS_CODEX_BIN: missing });
+  assert.equal(statusLine(viaShell.stdout), `${missing} (from BOTMANCERS_CODEX_BIN; NOT an executable file)`);
+  for (const out of [none, viaPath, viaCoreEnv, viaShell]) {
+    assert.ok(!out.stdout.includes(SENTINEL_HERMES) && !out.stderr.includes(SENTINEL_HERMES), 'status shows no unrelated environment value');
+  }
+  assertNoTokens(s.home, none.stdout, viaPath.stdout, viaCoreEnv.stdout, viaShell.stdout);
+});
+
+test('Codex resolution: override > PATH > executable ChatGPT.app bundle on macOS only', async t => {
+  const { resolveCodexBinary, codexStatusLine } = await import('../dist/provider-binaries.js');
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'botmancers-codex-bin-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const exe = (file, executable = true) => {
+    mkdirSync(join(file, '..'), { recursive: true });
+    writeFileSync(file, '#!/bin/sh\n');
+    chmodSync(file, executable ? 0o755 : 0o644);
+    return file;
+  };
+  const onPath = exe(join(root, 'path/codex'));
+  const bundle = exe(join(root, 'ChatGPT.app/Contents/Resources/codex-cli/bin/codex'));
+  const plain = exe(join(root, 'plain/codex'), false);
+  const pathEnv = { PATH: join(root, 'path') };
+  assert.deepEqual(resolveCodexBinary({ env: { ...pathEnv, BOTMANCERS_CODEX_BIN: ' /opt/codex ' }, platform: 'darwin', chatgptAppPath: bundle }), { path: '/opt/codex', source: 'override' });
+  assert.deepEqual(resolveCodexBinary({ env: pathEnv, platform: 'darwin', chatgptAppPath: bundle }), { path: onPath, source: 'path' });
+  assert.deepEqual(resolveCodexBinary({ env: { PATH: join(root, 'plain') }, platform: 'darwin', chatgptAppPath: bundle }), { path: bundle, source: 'chatgpt_app' },
+    'a non-executable codex on PATH is skipped');
+  assert.deepEqual(resolveCodexBinary({ env: { PATH: '' }, platform: 'linux', chatgptAppPath: bundle }), { path: 'codex', source: 'unresolved' }, 'the bundle is macOS-only');
+  assert.deepEqual(resolveCodexBinary({ env: { PATH: '' }, platform: 'darwin', chatgptAppPath: plain }), { path: 'codex', source: 'unresolved' }, 'a non-executable bundle is not used');
+  assert.equal(codexStatusLine({ PATH: '' }, 'darwin', bundle), `${bundle} (bundled with ChatGPT.app)`);
+});
+
 test('setup into an unwritable location exits 9 without a stack trace', { skip: process.getuid?.() === 0 && 'root ignores permissions' }, async t => {
   const s = await sandbox(t);
   const locked = join(s.root, 'locked');

@@ -30,6 +30,7 @@ import { RESTART_ACTION, START_LOCK_ENV, activateRelease, activatablePending, cl
 import { createRedactor, type Redactor } from './redact.js';
 import { BRIDGE_SERVICE_ID, SERVICE_TOKENS_ENV, credentialState } from './setup.js';
 import { clientDoctorLines, mcpTarget } from './clients.js';
+import { codexStatusLine } from './provider-binaries.js';
 
 export const PRODUCT_EXIT = {
   ok: 0,
@@ -386,6 +387,9 @@ export function formatStatus(ctx: Ctx, view: Inspection, report: ManagedReport =
   if (view.repaired) lines.push(`  note        ${view.repaired}`);
   lines.push(`  home        ${ctx.paths.home}`);
   lines.push(...installLines(ctx, view, report));
+  // NOT-752: the Codex executable the core runs (core.env, then the shell,
+  // as the core's own environment is built); only its path is shown.
+  lines.push(`  codex       ${codexStatusLine({ ...(readEnvFile(ctx.paths.coreEnv) ?? {}), ...ctx.env })}`);
   const activates = report.pending && report.autoupdate ? `   (activates ${report.pending})` : '';
   const record = view.record;
   if (record) {

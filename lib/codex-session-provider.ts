@@ -45,7 +45,7 @@ import path from 'path';
 import { CodexAppServerClient, isUnknownMethod, spawnStdioTransport, type RpcResult, type RpcTransport } from './codex-app-server';
 import { addUsage, execRunFacts, parseCodexJsonl, usageFromBreakdown } from './codex-usage';
 import { workspaceContains } from './agent-registration';
-import { CODEX_BIN_ENV, describeCodexSource, resolveCodexBinary, type CodexBinary } from './codex-binary';
+import { CODEX_BIN_ENV, describeCodexSource, resolveCodexBinary, type CodexBinary, type ResolveCodexOptions } from './codex-binary';
 import { dbPath } from './home';
 import { SESSION_CONTEXT_EXEC_ENV, codexExecMcpArgs, codexThreadMcpConfig, withoutSessionContextEnv } from './session-context-launch';
 import {
@@ -132,6 +132,8 @@ export interface CodexProviderOptions {
   // The codex executable and leading args (default: resolveCodexBinary,
   // re-resolved on every app-server start).
   command?: string[];
+  // Test seam: the platform and ChatGPT.app location the resolver uses.
+  resolve?: Omit<ResolveCodexOptions, 'env'>;
   env?: NodeJS.ProcessEnv;
   // Allow the `codex exec` fallback (default true).
   execFallback?: boolean;
@@ -288,7 +290,7 @@ export class CodexRuntime {
 
   private resolveBinary(): CodexBinary {
     if (this.options.command) return { path: this.options.command[0], source: 'override' };
-    return resolveCodexBinary({ env: this.env });
+    return resolveCodexBinary({ ...this.options.resolve, env: this.env });
   }
 
   get command(): string[] {
