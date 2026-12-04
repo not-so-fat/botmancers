@@ -247,7 +247,7 @@ const READINESS_REASONS: Partial<Record<ProviderError['code'], string>> = {
   incompatible_version: 'The Agent’s runtime is installed but this version cannot serve Botmancers sessions. Update it, then retry.',
 };
 
-function recordReadiness(connectionId: string, result: ProviderResult<void>): ProviderReadiness {
+function recordReadiness(connectionId: string, result: ProviderResult<void>, logFailure = false): ProviderReadiness {
   const checked_at = Date.now();
   const readiness: ProviderReadiness = result.ok
     ? { ok: true, checked_at }
@@ -256,15 +256,12 @@ function recordReadiness(connectionId: string, result: ProviderResult<void>): Pr
         reason: result.error.startup?.message ?? READINESS_REASONS[result.error.code] ?? PROVIDER_UNAVAILABLE_MESSAGE,
       };
   const previous = readinessByConnection.get(connectionId);
-  readinessByConnection.set(connectionId, readiness);
-  // One core-log line per change (never one per retry), with the
-  // provider's own diagnostic text, which no caller sees.
-  if (!result.ok && (!previous || previous.ok || previous.code !== result.error.code || previous.cause !== (result.error.startup?.cause ?? null))) {
+  // Warm probes have no failWith diagnostic. Report only a changed failure.
+  if (logFailure && !result.ok && !readiness.ok && (!previous || previous.ok || previous.code !== readiness.code || previous.cause !== readiness.cause)) {
     const detail = String(result.error.message ?? '').replace(/[\r\n]+/g, ' ').slice(0, 300);
-    console.error('Session provider is not ready:', `connection=${connectionId} code=${result.error.code} cause=${result.error.startup?.cause ?? 'unknown'} message=${detail}`);
-  } else if (result.ok && previous && !previous.ok) {
-    console.error('Session provider is ready again:', `connection=${connectionId}`);
+    console.error('Session provider is not ready:', `connection=${connectionId} code=${readiness.code} cause=${readiness.cause ?? 'unknown'} message=${detail}`);
   }
+  readinessByConnection.set(connectionId, readiness);
   return readiness;
 }
 
@@ -526,7 +523,7 @@ export async function warmAgentProvider(db: Db, agentId: string, options: { only
   let timer: NodeJS.Timeout | null = null;
   try {
     const check = ctx.provider.ready(callContext({ deadlineAt: Date.now() + WARM_TIMEOUT_MS }))
-      .then(result => recordReadiness(connectionId, result));
+      .then(result => recordReadiness(connectionId, result, true));
     const late = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), WARM_TIMEOUT_MS); timer.unref?.(); });
     return (await Promise.race([check, late])) ?? readinessByConnection.get(connectionId) ?? null;
   } catch {
