@@ -35,6 +35,7 @@
 // owns per pin), so history reads work the same for both routes. Grants are
 // checked by the caller (lib/service-api for services); this module checks
 // the requester owns the pin. Rows name Botmancers references only.
+import fs from 'fs';
 import os from 'os';
 import { createHash, randomUUID } from 'crypto';
 import db, { bots, type Principal } from './db';
@@ -51,6 +52,7 @@ import {
   refreshProviderSession,
   sendProviderTurn,
   startProviderSession,
+  type ProviderReadiness,
   type ProviderTurnView,
 } from './provider-sessions';
 import { ExchangeError } from './session-exchanges';
@@ -79,7 +81,9 @@ export type PinErrorCode =
   | 'authority_not_allowed'
   | 'agent_unavailable'
   | 'provider_failed'
-  | 'idempotency_conflict';
+  | 'idempotency_conflict'
+  // NOT-752: the Agent's runtime could not start (a known cause).
+  | 'provider_unavailable';
 
 export const PIN_ERROR_STATUS: Record<PinErrorCode, number> = {
   invalid_request: 400,
@@ -100,6 +104,7 @@ export const PIN_ERROR_STATUS: Record<PinErrorCode, number> = {
   agent_unavailable: 409,
   provider_failed: 502,
   idempotency_conflict: 409,
+  provider_unavailable: 503,
 };
 
 export class PinError extends Error {
@@ -295,6 +300,15 @@ export function sessionOwner(ref: string): string | null {
   if (binding) return binding.agent_id;
   const native = db.prepare('SELECT agent_id FROM provider_sessions WHERE id = ?').get(ref) as { agent_id: string } | undefined;
   return native?.agent_id ?? null;
+}
+
+// NOT-752: why a resolved workspace cannot host a new session, or null.
+export function workspaceProblem(workspace: string): 'missing' | 'not_directory' | null {
+  try {
+    return fs.statSync(workspace).isDirectory() ? null : 'not_directory';
+  } catch {
+    return 'missing';
+  }
 }
 
 function expandHome(path: string | null | undefined): string | null {
@@ -759,10 +773,16 @@ type Resolved = { kind: 'session'; summary: SessionSummary; route: 'provider' | 
 // registered-Agent message gives up on existing sessions.
 const CANDIDATE_LIMIT = 10;
 
-async function resolveTarget(facts: AgentFacts, mayStart: boolean, freshSession: boolean): Promise<Resolved> {
+async function resolveTarget(facts: AgentFacts, mayStart: boolean, freshSession: boolean, readiness: ProviderReadiness | null): Promise<Resolved> {
   const agentId = facts.bot.id;
   // NOT-619: a fresh session skips home and newest-session resolution and
   // goes straight to the start branch below; every gate there still applies.
+  // NOT-752: the runtime's last startup check failed. A refusal that only
+  // follows from that (no session reachable, no start possible) names the
+  // startup failure and its fix; a genuine policy or scope refusal does not.
+  const startupFailure = (): PinError | null => (readiness && !readiness.ok
+    ? new PinError('provider_unavailable', readiness.reason)
+    : null);
   if (!freshSession) {
     let sawBusy = false;
     const consider = async (ref: string): Promise<{ summary: SessionSummary; route: 'provider' | 'engine' } | 'busy' | null> => {
@@ -794,12 +814,23 @@ async function resolveTarget(facts: AgentFacts, mayStart: boolean, freshSession:
       else if (chosen) return { kind: 'session', ...chosen, resolution: 'newest' };
     }
     if (sawBusy) throw new PinError('source_session_busy', 'Every eligible session of this Agent has a turn in progress; send again when one finishes.');
+    // Sessions of this runtime exist but none could be reached because it
+    // did not start: that, not the policy, is why nothing took the message.
+    const unreachable = startupFailure();
+    if (unreachable && listAgentSessions(db, agentId, 'all').some(summary => {
+      const row = getProviderSessionRow(db, agentId, summary.ref);
+      return !!row && row.runtime_connection_id === facts.connectionId && row.availability !== 'missing';
+    })) {
+      throw unreachable;
+    }
   }
   // No eligible session: start one only under policy, with a workspace.
   if (!facts.policy?.allow_new_sessions) {
     throw new PinError('no_eligible_session', 'This Agent has no session that can take a message, and its policy does not allow new sessions. Pin one of its sessions, or ask the owner to allow new sessions.');
   }
   if (!facts.provider?.start) {
+    const cannotStart = startupFailure();
+    if (cannotStart) throw cannotStart;
     throw new PinError('no_eligible_session', 'This Agent has no session that can take a message, and its runtime cannot start a new one from here.');
   }
   const scope = readStoredScope(facts.bot);
@@ -814,6 +845,14 @@ async function resolveTarget(facts: AgentFacts, mayStart: boolean, freshSession:
   }
   if (!mayStart) {
     throw new PinError('no_eligible_session', 'This Agent has no session that can take a message, and this caller does not start new sessions. Pin one of its sessions instead.');
+  }
+  // NOT-752: the configured workspace must be a directory on this computer.
+  // The core log names the full path; the caller never sees it.
+  const problem = workspaceProblem(workspace);
+  if (problem) {
+    console.error(`Agent default workspace is unusable: agent=${agentId} path=${workspace} problem=${problem}`);
+    throw new PinError('workspace_required', `This Agent has no session that can take a message, and its configured default workspace ${problem === 'missing' ? 'does not exist' : 'is not a directory'} on this computer. `
+      + 'Ask the owner to create it or choose another default workspace (the Botmancers core log names the path), or pin one of its sessions.');
   }
   return { kind: 'start', workspace };
 }
@@ -841,9 +880,9 @@ export async function messageAgent(input: MessageAgentInput): Promise<MessageAge
   }
   if (input.conversationId) requireVisibleConversation(input.requester, input.conversationId);
   else if (input.requester.kind !== 'service') throw new PinError('invalid_request', 'conversation_id is required: the thread that holds this conversation.');
-  if (bots.getById(input.agentId)) await warmAgentProvider(db, input.agentId);
+  const readiness = bots.getById(input.agentId) ? await warmAgentProvider(db, input.agentId) : null;
   const facts = agentFacts(input.agentId);
-  const target = await resolveTarget(facts, input.mayStart, freshSession);
+  const target = await resolveTarget(facts, input.mayStart, freshSession, readiness);
   const now = input.now ?? Date.now();
   if (target.kind === 'session') {
     input.onResolved?.({ agentId: input.agentId, sessionRef: target.summary.ref, resolution: target.resolution });

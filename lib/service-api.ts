@@ -41,7 +41,7 @@ import { apiStateOf, cancelExchangeCommand, dispatchExchange, exchanges, getExch
 import { EXCHANGE_KEY_PREFIX, MESSAGE_KEY_PREFIX, SERVICE_CAPABILITIES, type ServiceCapability } from './service-grants';
 import { serviceRedactor } from './service-redaction';
 import { recoveryFor, type Recovery, type SessionActions } from './session-actions';
-import { warmAgentProvider } from './provider-sessions';
+import { lastProviderReadiness, warmAgentProvider } from './provider-sessions';
 import { SESSION_CONTEXT_PRINCIPAL, type SessionContextResolution } from './session-context';
 import { RESERVED_SERVICE_IDS } from './service-token-auth';
 import {
@@ -104,6 +104,8 @@ export type ServiceApiErrorCode =
   | 'action_unavailable'
   | 'approval_required'
   | 'provider_failed'
+  // NOT-752: the Agent's runtime did not start (a known cause).
+  | 'provider_unavailable'
   // NOT-515: session shares.
   | 'share_not_found'
   | 'share_expired'
@@ -143,6 +145,7 @@ export const SERVICE_API_ERROR_STATUS: Record<ServiceApiErrorCode, number> = {
   action_unavailable: 409,
   approval_required: 403,
   provider_failed: 502,
+  provider_unavailable: 503,
   share_not_found: 404,
   share_expired: 410,
   share_revoked: 410,
@@ -327,6 +330,10 @@ export interface ServiceAgentView {
   title: string;
   runtime: string;
   available: boolean;
+  // NOT-752: additive. Why available is false, when Botmancers knows:
+  // setup_required (not configured to launch) or provider_unavailable (its
+  // runtime's last startup check failed; reason says how to fix it).
+  unavailable?: { code: 'setup_required' | 'provider_unavailable'; reason: string };
   capabilities: ServiceCapability[];
   // NOT-507: additive. How a message to this Agent (POST
   // /agents/{id}/messages) resolves: its configured home session, if any,
@@ -358,17 +365,38 @@ function agentActivity(bot: Bot): number {
 
 function agentView(ctx: ServiceContext, bot: Bot): ServiceAgentView {
   const resolved = resolveAgent(bot);
+  const readiness = resolved.launchable ? lastProviderReadiness(db, bot.id) : null;
+  const unavailable: ServiceAgentView['unavailable'] = !resolved.launchable
+    ? { code: 'setup_required', reason: 'The owner has not finished configuring this agent (runtime connection and session scope).' }
+    : readiness && !readiness.ok ? { code: 'provider_unavailable', reason: readiness.reason } : undefined;
   return {
     agent_id: bot.id,
     name: bot.name,
     title: bot.title,
     runtime: resolved.agent,
-    available: resolved.launchable,
+    available: !unavailable,
+    ...(unavailable ? { unavailable } : {}),
     capabilities: holds(ctx, bot.id) ? [...SERVICE_CAPABILITIES] : [],
     messaging: agentMessagingReadiness(bot),
     created_at: bot.created_at,
     last_activity_at: agentActivity(bot),
   };
+}
+
+// NOT-752: checks each reachable, launchable Agent's runtime (once per
+// runtime connection, bounded) so the listing reports one that cannot start
+// as unavailable, and available again once it starts.
+export async function warmServiceAgents(ctx: ServiceContext, agentIds: string[] | null = null): Promise<void> {
+  const seen = new Set<string>();
+  const checks: Promise<unknown>[] = [];
+  for (const bot of reachableAgents(ctx)) {
+    if (agentIds && !agentIds.includes(bot.id)) continue;
+    const resolved = resolveAgent(bot);
+    if (!resolved.launchable || !resolved.runtime_connection_id || seen.has(resolved.runtime_connection_id)) continue;
+    seen.add(resolved.runtime_connection_id);
+    checks.push(warmAgentProvider(db, bot.id));
+  }
+  await Promise.all(checks);
 }
 
 export function listServiceAgents(ctx: ServiceContext, query: ListQuery): Page<ServiceAgentView> {

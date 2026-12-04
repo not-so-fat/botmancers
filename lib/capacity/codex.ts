@@ -2,6 +2,7 @@
 // Adapted from agent-dealer; Botmancers-owned (client name botmancers).
 
 import { spawn, type ChildProcess } from 'node:child_process';
+import { resolveCodexBinary } from '../codex-binary';
 import type { CapacityWindow } from './types';
 import { remainingPercentFromFraction, remainingPercentFromUsedPercent } from './types';
 
@@ -138,10 +139,12 @@ function errorLooksAuth(error: unknown): boolean {
  */
 export function readCodexCapacity(opts: {
   command?: string;
+  env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   spawnImpl?: typeof spawn;
 } = {}): Promise<{ windows: CapacityWindow[] | null; failure: FailureKind | null }> {
-  const command = opts.command || process.env.BOTMANCERS_CODEX_BIN || 'codex';
+  // NOT-752: the same executable the session runtime starts.
+  const command = opts.command || resolveCodexBinary({ env: opts.env }).path;
   const timeoutMs = opts.timeoutMs ?? codexCapacityTimeoutMs();
   const spawnImpl = opts.spawnImpl ?? spawn;
   return new Promise(resolve => {
@@ -200,7 +203,7 @@ export function readCodexCapacity(opts: {
     try {
       child = spawnImpl(command, ['app-server'], {
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: process.env,
+        env: opts.env ?? process.env,
       });
     } catch {
       fail('unavailable');
