@@ -262,7 +262,23 @@ function rpcFailure(result: Extract<RpcResult<unknown>, { ok: false }>, op: stri
   if (result.kind === 'timeout') return providerError('timed_out', `${op} timed out`) as never;
   if (result.kind === 'aborted') return providerError('cancelled', `${op} aborted`) as never;
   if (result.kind === 'closed') return providerError('unavailable', `${op}: app-server closed`) as never;
-  return providerError('invalid_input', `${op} refused (${result.error.code})`) as never;
+  const { code, message, data } = result.error;
+  const prefix = `${op} refused (${code})`;
+  let preview = '';
+  if (data !== undefined) {
+    try {
+      const json = JSON.stringify(data);
+      preview = json.length > 100 ? `${json.slice(0, 100)}…` : json;
+    } catch {
+      preview = '[could not serialize]';
+    }
+  }
+  const suffix = preview ? ` [data: ${preview}]` : '';
+  // Fit the core log's existing provider diagnostic limit.
+  const limit = 300 - prefix.length - suffix.length - 2;
+  const detail = message.trim();
+  const description = detail.length > limit ? `${detail.slice(0, limit - 1)}…` : detail;
+  return providerError('invalid_input', `${prefix}${description ? `: ${description}` : ''}${suffix}`) as never;
 }
 
 // ---- runtime: one app-server per provider configuration ----
