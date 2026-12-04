@@ -542,8 +542,9 @@ async function main() {
   const lastAudit = () => db.prepare('SELECT * FROM service_audit_events ORDER BY id DESC LIMIT 1').get();
   const sessionsList = await serviceOperations.listSessions(grok, writer.id, { cursor: null, limit: null, status: null });
   const listed = sessionsList.body.items.find(item => item.ref === pin1);
-  assert(sessionsList.status === 200 && listed && listed.title === 'Fix the uploader retry' && listed.home === false && listed.actions.ask.available === true,
-    'sessions list: recognizable title, home flag, and per-action availability');
+  assert(sessionsList.status === 200 && listed && listed.title === 'Fix the uploader retry' && listed.home === false && listed.actions.ask.available === false
+    && listed.actions.ask.code === 'session_not_resumable' && listed.actions.resume.available === true,
+    'sessions list: recognizable title, home flag, and availability of exchanges and resume');
   const agentView = await serviceOperations.getAgent(grok, homeAgent.id);
   assert(agentView.body.messaging.home_session_ref === homeRef && agentView.body.messaging.default_workspace_set === false && !('default_workspace' in agentView.body.messaging),
     'agent view: how messaging resolves, never the workspace itself');
@@ -602,7 +603,7 @@ async function main() {
   };
   const listedMcp = await call('botmancers_list_sessions', { agent_id: writer.id });
   const pick = listedMcp.data.items.find(item => item.title === 'Write release notes');
-  assert(pick && pick.actions.resume.available === true && !('state' in pick), 'list_sessions: pick a past session by title; actions shown');
+  assert(pick && pick.actions.ask.available === false && pick.actions.resume.available === true && !('state' in pick), 'list_sessions: pick a past session by title; actions shown');
   const mPin = await call('botmancers_pin_session', { session_ref: pick.ref, action: 'ask', idempotency_key: 'mcp-1' });
   const f1 = await call('botmancers_send_to_pin', { pin_ref: mPin.data.pin.pin_ref, content: 'First follow-up', idempotency_key: 'mcp-2' });
   const f2 = await call('botmancers_send_to_pin', { pin_ref: mPin.data.pin.pin_ref, content: 'Second follow-up', idempotency_key: 'mcp-3' });
