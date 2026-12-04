@@ -28,9 +28,11 @@ const TMP = path.join(os.tmpdir(), `botmancers-session-pins-${TAG}`);
 const DB_PATH = path.join(TMP, 'botmancers.db');
 const STATE = path.join(TMP, 'provider.json');
 const IDS_PATH = path.join(TMP, 'ids.json');
+// NOT-752: a default workspace must be a real directory to start in.
+const WORK_A = path.join(TMP, 'work', 'a');
 if (!RESTART) {
   fs.rmSync(TMP, { recursive: true, force: true });
-  fs.mkdirSync(TMP, { recursive: true });
+  fs.mkdirSync(WORK_A, { recursive: true });
 }
 process.env.BOTMANCERS_DB_PATH = DB_PATH;
 process.env.BOTMANCERS_NO_AUTOPROCESS = '1';
@@ -47,6 +49,7 @@ const pins = jiti('../lib/session-pins.ts');
 const actions = jiti('../lib/session-actions.ts');
 const { serviceOperations, resetServiceApiRateLimits } = jiti('../lib/service-api-http.ts');
 const mcp = jiti('../lib/mcp-bridge-v2.ts');
+const diagnostics = jiti('../lib/startup-diagnostics.ts');
 const fake = require('./support/fake-session-provider');
 
 const db = dbModule.default;
@@ -70,6 +73,14 @@ const grok = { kind: 'service', id: 'grok-bot' };
 const other = { kind: 'service', id: 'other-bot' };
 const sendsTo = id => fake.loadFakeState(STATE).calls.filter(call => call.op === 'sendTurn' && call.session === id).length;
 const sends = () => fake.providerCalls(STATE, 'sendTurn');
+async function call752(name, args) {
+  try {
+    return { data: await mcp.callMcpV2Tool(grok, name, args, { v1Operations: [] }) };
+  } catch (error) {
+    if (error instanceof mcp.McpV2Error) return { error: mcp.mcpV2ErrorBody(error).error };
+    throw error;
+  }
+}
 
 function agent(name, connectionId, policy, extra = {}) {
   const bot = dbModule.bots.create({
@@ -138,16 +149,16 @@ async function main() {
   const connectionId = runtimeConnections.create({ provider: 'codex', label: 'Codex laptop', host: 'This computer' }).id;
   registerFake(connectionId);
   fake.seedFakeProvider(STATE, [
-    { id: 'home-1-SECRET', title: 'Home session', workspace: '/work/a' },
-    { id: 'old-1-SECRET', title: 'Archived spike', workspace: '/work/a', lifecycle: 'archived', resumable: true },
-    { id: 'busy-1-SECRET', title: 'Busy work', workspace: '/work/a', busy: true },
-    { id: 'gone-1-SECRET', title: 'Gone soon', workspace: '/work/a' },
-    { id: 'pin-1-SECRET', title: 'Fix the uploader retry', workspace: '/work/a' },
-    { id: 'pin-2-SECRET', title: 'Write release notes', workspace: '/work/a' },
+    { id: 'home-1-SECRET', title: 'Home session', workspace: WORK_A },
+    { id: 'old-1-SECRET', title: 'Archived spike', workspace: WORK_A, lifecycle: 'archived', resumable: true },
+    { id: 'busy-1-SECRET', title: 'Busy work', workspace: WORK_A, busy: true },
+    { id: 'gone-1-SECRET', title: 'Gone soon', workspace: WORK_A },
+    { id: 'pin-1-SECRET', title: 'Fix the uploader retry', workspace: WORK_A },
+    { id: 'pin-2-SECRET', title: 'Write release notes', workspace: WORK_A },
   ]);
   const write = { mode: 'workspace_write', newSessions: true, resumeEdits: true };
   const homeAgent = agent('Home', connectionId, write);
-  const writer = agent('Writer', connectionId, write, { defaultWorkspace: '/work/a' });
+  const writer = agent('Writer', connectionId, write, { defaultWorkspace: WORK_A });
   const reader = agent('Reader', connectionId, { mode: 'read_only', newSessions: false });
   const nowhere = agent('Nowhere', connectionId, { mode: 'read_only', newSessions: true });
   const outsider = agent('Outsider', connectionId, { mode: 'read_only', newSessions: false });
@@ -195,7 +206,7 @@ async function main() {
   const started = await pins.messageAgent({ requester: grok, agentId: writer.id, content: 'Start please', idempotencyKey: 'w-start', mayStart: true });
   await started.settled;
   const startCall = fake.loadFakeState(STATE).calls.filter(call => call.op === 'startSession').pop();
-  assert(started.resolution === 'started' && started.pin.route === 'provider' && startCall.workspace === '/work/a' && startCall.authority === 'read_only'
+  assert(started.resolution === 'started' && started.pin.route === 'provider' && startCall.workspace === WORK_A && startCall.authority === 'read_only'
     && fake.providerCalls(STATE, 'startSession') === startsBefore + 1, 'started: only under policy, in the default workspace, read-only');
   assert(count('SELECT COUNT(*) AS n FROM session_pin_turns') === turnsBefore + 1, 'refused messages wrote no turn rows');
   fake.mutateFakeProvider(STATE, state => { state.sessions['pin-1-SECRET'].deleted = false; state.sessions['pin-2-SECRET'].deleted = false; });
@@ -229,7 +240,7 @@ async function main() {
     && fresh2.pin.session_ref !== pin1 && fresh2.pin.session_ref !== pin2
     && fresh1.pin.session_ref !== fresh2.pin.session_ref
     && fresh1.pin.authority === 'read_only' && fresh2.pin.authority === 'read_only'
-    && freshCall.authority === 'read_only' && freshCall.workspace === '/work/a'
+    && freshCall.authority === 'read_only' && freshCall.workspace === WORK_A
     && fake.providerCalls(STATE, 'startSession') === freshStarts + 2,
     'fresh_session twice: two different new read-only session_refs in the default workspace, neither reuses pin-1 or pin-2');
   // Every start-branch gate still applies to a fresh session.
@@ -237,7 +248,7 @@ async function main() {
     'no_eligible_session', 'fresh + policy forbids new sessions -> no_eligible_session (the busy session is skipped, not waited on)');
   await rejects(pins.messageAgent({ requester: grok, agentId: nowhere.id, content: 'x', idempotencyKey: 'fresh-nowhere', mayStart: true, freshSession: true }),
     'workspace_required', 'fresh + no default workspace -> workspace_required');
-  const scoped = agent('Scoped', connectionId, write, { defaultWorkspace: '/work/a' });
+  const scoped = agent('Scoped', connectionId, write, { defaultWorkspace: WORK_A });
   db.prepare('UPDATE bots SET session_scope_kind = ?, session_scope_items = ? WHERE id = ?').run('sessions', JSON.stringify(['pinned-ref']), scoped.id);
   await rejects(pins.messageAgent({ requester: grok, agentId: scoped.id, content: 'x', idempotencyKey: 'fresh-scoped', mayStart: true, freshSession: true }),
     'no_eligible_session', 'fresh + sessions-kind scope -> no_eligible_session');
@@ -254,7 +265,7 @@ async function main() {
   // before newest resolution or a start). Home borrows a default workspace
   // for the start; everything is restored below so later sections still
   // see Home with no default workspace and oldRef as the newest session.
-  db.prepare('UPDATE bots SET default_workspace = ? WHERE id = ?').run('/work/a', homeAgent.id);
+  db.prepare('UPDATE bots SET default_workspace = ? WHERE id = ?').run(WORK_A, homeAgent.id);
   fake.mutateFakeProvider(STATE, state => { state.sessions['home-1-SECRET'].deleted = false; state.sessions['home-1-SECRET'].busy = true; });
   await rejects(pins.messageAgent({ requester: grok, agentId: homeAgent.id, content: 'Still there?', idempotencyKey: 'h-busy', mayStart: true }),
     'source_session_busy', 'control: without the flag, a busy home session throws source_session_busy');
@@ -418,6 +429,101 @@ async function main() {
     && causeLines[0].includes('SECRET-MARKER-123') && !/[\r\n]/.test(causeLines[0]), 'the provider-reported cause writes one log line with the agent id, the code and the provider text');
   pins.detachPin(grok, causePin.pin.id);
 
+  console.log('\nNOT-752: a runtime that cannot start is provider_unavailable; policy refusals stay; recovery');
+  let runtimeDown = true;
+  const STARTUP_FIX = 'Codex could not start: no codex executable was found (checked BOTMANCERS_CODEX_BIN, codex on PATH, and on macOS the ChatGPT.app bundle).';
+  contract.clearSessionProviders({ builtins: true });
+  contract.registerSessionProvider({ connectionId }, () => {
+    const inner = fake.createFakeSessionProvider({ statePath: STATE, ignoreScope: true });
+    return {
+      ...inner,
+      capabilities: () => (runtimeDown ? { ...inner.capabilities(), resume: false, start: false, authorities: [] } : inner.capabilities()),
+      ready: async () => (runtimeDown
+        ? { ok: false, error: { code: 'unavailable', message: 'spawn codex ENOENT SECRET-MARKER-752', startup: { cause: 'binary_missing', message: STARTUP_FIX } } }
+        : { ok: true, value: undefined }),
+    };
+  });
+  const starter = agent('Starter', connectionId, { mode: 'read_only', newSessions: true }, { defaultWorkspace: WORK_A });
+  const locked = agent('Locked', connectionId, { mode: 'read_only', newSessions: false });
+  const listedAgent = async id => (await call752('botmancers_list_agents', {})).data.items.find(item => item.agent_id === id);
+  const startsDown = fake.providerCalls(STATE, 'startSession');
+  const downLog = [];
+  const keepConsoleError = console.error;
+  console.error = (...args) => { downLog.push(args.map(String).join(' ')); };
+  let starterDown, writerDown, lockedDown, mcpDown, listedDown, lockedListed;
+  try {
+    starterDown = await pins.messageAgent({ requester: grok, agentId: starter.id, content: 'Hi', idempotencyKey: 'n752-1', mayStart: true }).catch(error => error);
+    writerDown = await pins.messageAgent({ requester: grok, agentId: writer.id, content: 'Hi', idempotencyKey: 'n752-2', mayStart: false }).catch(error => error);
+    lockedDown = await pins.messageAgent({ requester: grok, agentId: locked.id, content: 'Hi', idempotencyKey: 'n752-3', mayStart: true }).catch(error => error);
+    mcpDown = await call752('botmancers_message_agent', { agent_id: starter.id, content: 'Hi', idempotency_key: 'n752-mcp-1' });
+    listedDown = await listedAgent(starter.id);
+    lockedListed = await listedAgent(locked.id);
+  } finally {
+    console.error = keepConsoleError;
+  }
+  assert(starterDown instanceof pins.PinError && starterDown.code === 'provider_unavailable' && starterDown.message === STARTUP_FIX && starterDown.recovery === 'ask_owner',
+    `no session and a runtime that cannot start: provider_unavailable with the startup fix, not no_eligible_session (got ${starterDown && starterDown.code})`);
+  assert(writerDown instanceof pins.PinError && writerDown.code === 'provider_unavailable',
+    `sessions exist but the runtime cannot start: provider_unavailable, not no_eligible_session (got ${writerDown && writerDown.code})`);
+  assert(lockedDown instanceof pins.PinError && lockedDown.code === 'no_eligible_session' && /policy does not allow new sessions/.test(lockedDown.message),
+    `a genuine policy refusal stays no_eligible_session even while the runtime is down (got ${lockedDown && lockedDown.code})`);
+  assert(mcpDown.error && mcpDown.error.code === 'provider_unavailable' && mcpDown.error.recovery === 'ask_owner' && mcpDown.error.retryable === true
+    && mcpDown.error.message === STARTUP_FIX && !JSON.stringify(mcpDown).includes('SECRET-MARKER-752'),
+    'MCP message_agent: provider_unavailable, recovery ask_owner, the actionable cause, never the raw provider text');
+  assert(listedDown && listedDown.available === false && listedDown.unavailable.code === 'provider_unavailable' && listedDown.unavailable.reason === STARTUP_FIX
+    && lockedListed.available === false, 'MCP list_agents: every Agent on the runtime is available: false, with the cause');
+  assert(fake.providerCalls(STATE, 'startSession') === startsDown, 'nothing was started while the runtime was down');
+  assert(downLog.some(line => line.includes('SECRET-MARKER-752')), 'the raw provider text goes to the core log only');
+  const pinsDown = (await serviceOperations.getAgent(grok, starter.id)).body;
+  assert(pinsDown.available === false && pinsDown.unavailable.code === 'provider_unavailable', 'the service agent view agrees');
+
+  runtimeDown = false;
+  const listedUp = await listedAgent(starter.id);
+  assert(listedUp && listedUp.available === true && !('unavailable' in listedUp), 'recovery: list_agents reports the Agent available again');
+  const mcpUp = await call752('botmancers_message_agent', { agent_id: starter.id, content: 'Hi', idempotency_key: 'n752-mcp-2' });
+  assert(mcpUp.data && mcpUp.data.resolution === 'started' && fake.providerCalls(STATE, 'startSession') === startsDown + 1,
+    'recovery: message_agent starts a session as before');
+  await rejects(pins.messageAgent({ requester: grok, agentId: locked.id, content: 'Hi', idempotencyKey: 'n752-4', mayStart: true }),
+    'no_eligible_session', 'healthy runtime: the policy refusal is unchanged');
+
+  console.log('\nNOT-752: the default workspace must be a directory (tilde expanded)');
+  const realHome = process.env.HOME;
+  const fakeHome = path.join(TMP, 'home');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  process.env.HOME = fakeHome;
+  const tilde = agent('Tilde', connectionId, { mode: 'read_only', newSessions: true }, { defaultWorkspace: '~/ws-752' });
+  const wsLog = [];
+  console.error = (...args) => { wsLog.push(args.map(String).join(' ')); };
+  let wsMissing, wsFile, wsMcp, wsDiag;
+  try {
+    wsMissing = await pins.messageAgent({ requester: grok, agentId: tilde.id, content: 'Hi', idempotencyKey: 'ws-1', mayStart: true }).catch(error => error);
+    fs.writeFileSync(path.join(fakeHome, 'ws-752'), 'not a directory');
+    wsFile = await pins.messageAgent({ requester: grok, agentId: tilde.id, content: 'Hi', idempotencyKey: 'ws-2', mayStart: true }).catch(error => error);
+    wsMcp = await call752('botmancers_message_agent', { agent_id: tilde.id, content: 'Hi', idempotency_key: 'ws-mcp' });
+    wsDiag = diagnostics.workspaceDiagnostics(dbModule.bots.getAll(), fakeHome);
+  } finally {
+    console.error = keepConsoleError;
+  }
+  const full = path.join(fakeHome, 'ws-752');
+  assert(wsMissing instanceof pins.PinError && wsMissing.code === 'workspace_required' && /does not exist/.test(wsMissing.message) && !wsMissing.message.includes(fakeHome),
+    `missing ~/ws-752: workspace_required, the caller never sees the path (got ${wsMissing && wsMissing.code})`);
+  assert(wsLog.some(line => line.includes(`path=${full} problem=missing`) && line.includes(tilde.id)), 'the core log names the full, tilde-expanded missing path');
+  assert(wsFile instanceof pins.PinError && wsFile.code === 'workspace_required' && /is not a directory/.test(wsFile.message)
+    && wsLog.some(line => line.includes(`path=${full} problem=not_directory`)), 'a file where the workspace should be: workspace_required, not a directory');
+  assert(wsMcp.error && wsMcp.error.code === 'workspace_required' && wsMcp.error.recovery === 'ask_owner' && !JSON.stringify(wsMcp).includes(fakeHome),
+    'MCP message_agent: workspace_required without the path');
+  assert(wsDiag.some(line => line.startsWith('Agent default workspace is not a directory') && line.includes(`path=${full}`))
+    && !wsDiag.some(line => line.includes(WORK_A)), 'startup diagnostics flag the unusable workspace with its full path and leave valid ones alone');
+  fs.rmSync(full);
+  fs.mkdirSync(full);
+  const wsOk = await pins.messageAgent({ requester: grok, agentId: tilde.id, content: 'Hi', idempotencyKey: 'ws-3', mayStart: true });
+  await wsOk.settled;
+  const wsCall = fake.loadFakeState(STATE).calls.filter(c => c.op === 'startSession').pop();
+  assert(wsOk.resolution === 'started' && wsCall.workspace === full && diagnostics.workspaceDiagnostics([tilde], fakeHome).length === 0,
+    'an existing ~/ws-752 directory: the session starts there (tilde expanded)');
+  process.env.HOME = realHome;
+  registerFake(connectionId);
+
   console.log('\nDetach and switch');
   const switched = await pins.createPin({ requester: grok, sessionRef: pin2, action: 'ask', idempotencyKey: 'p2', replacePinRef: pinRef });
   const old = pins.requirePin(grok, pinRef);
@@ -483,7 +589,7 @@ async function main() {
   assert(auditRows.length === 13, `every call appended exactly one audit row (${auditRows.length})`);
   const everything = JSON.stringify([auditRows, sessionsList.body, agentView.body, msg.body, svcPin.body, svcSend.body,
     db.prepare('SELECT * FROM session_pins').all(), db.prepare('SELECT * FROM session_pin_events').all(), db.prepare('SELECT * FROM session_pin_turns').all()]);
-  assert(!SECRET.test(everything) && !everything.includes('/work/a'), 'no provider id or workspace path in any view, row, event, or audit');
+  assert(!SECRET.test(everything) && !everything.includes(WORK_A), 'no provider id or workspace path in any view, row, event, or audit');
 
   console.log('\nMCP: the same contract, with recovery');
   const call = async (name, args) => {

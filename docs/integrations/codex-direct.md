@@ -6,8 +6,24 @@ It is installed by default for every runtime connection whose provider is
 `codex`, so a registered direct Codex Agent can discover, read, start, resume,
 observe, and cancel native Codex sessions — including threads created before
 Botmancers. Set `BOTMANCERS_CODEX_PROVIDER=off` to not
-install it; `BOTMANCERS_CODEX_BIN` names the `codex` executable (default
-`codex` on `PATH`).
+install it.
+
+## Which `codex` runs (NOT-752)
+
+`lib/codex-binary.ts` picks one executable, used alike by the session
+runtime, the capacity reader (`lib/capacity/codex.ts`), and
+`botmancers status` (which prints it, with where it came from):
+
+1. `BOTMANCERS_CODEX_BIN`, when set (core.env or the shell);
+2. an executable `codex` on `PATH`;
+3. on macOS only, the Codex CLI bundled with ChatGPT.app,
+   `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`, when
+   it is executable;
+4. otherwise plain `codex` (spawning it fails: `binary_missing`).
+
+The choice is re-made on every app-server start, so installing Codex (or
+fixing `BOTMANCERS_CODEX_BIN`) is picked up without restarting Botmancers.
+At startup the core logs the executable it will run.
 
 ## Protocol
 
@@ -50,6 +66,20 @@ nothing runs), and `account/read`. Failures are structured:
 
 The registry surfaces them as `provider_unavailable`, `unsupported`, and
 `auth_required`.
+
+NOT-752: a probe that fails also names a startup cause — `binary_missing`
+(spawn ENOENT), `not_executable` (EACCES/EPERM), `spawn_failed`,
+`startup_failed` (the app-server exited before `initialize`),
+`auth_required`, or `unsupported` — with fixed, caller-safe fix text (no
+path, no Codex output). The core log gets one line per change of outcome
+(`Codex runtime did not start: cause=… executable=<full path> (<source>)`,
+and `Codex runtime started again: …` on recovery), never one per retry. The
+last outcome per runtime connection is kept: `botmancers_list_agents`
+reports such an Agent `available: false` with `unavailable.code`
+`provider_unavailable` and the fix, and `botmancers_message_agent` answers
+`provider_unavailable` when the failed start, not a policy or scope, is why
+no session could take the message. The next successful probe makes the Agent
+available again.
 
 ## `codex exec resume` fallback
 

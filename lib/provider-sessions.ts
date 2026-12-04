@@ -29,6 +29,7 @@ import {
   sessionProviderFor,
   type ProviderCallContext,
   type ProviderError,
+  type ProviderResult,
   type ProviderScope,
   type ProviderSessionRecord,
   type ProviderTurnResult,
@@ -220,8 +221,60 @@ async function readyContext(db: Db, agentId: string, input: { correlation?: Atte
   const ctx = agentContext(db, agentId);
   if (!ctx.provider.ready) return ctx;
   const ready = await ctx.provider.ready(callContext(input));
+  recordReadiness(ctx.connection.id, ready);
   if (!ready.ok) failWith(ready.error, undefined, agentId);
   return { ...ctx, capabilities: normalizeCapabilities(ctx.provider.capabilities()) };
+}
+
+// ---- readiness (NOT-752) ----
+// The last readiness answer of each runtime connection's provider, so a
+// runtime that cannot start is reported as such (botmancers_list_agents,
+// botmancers_message_agent) instead of as a missing session or a policy
+// refusal, and reported available again once a later check succeeds. In
+// memory: a Botmancers restart re-checks on the next probe.
+
+export type ProviderReadiness =
+  | { ok: true; checked_at: number }
+  // reason: caller-safe text (the provider's startup template, or a fixed
+  // message per code); never the provider's own diagnostic output.
+  | { ok: false; code: ProviderError['code']; cause: string | null; reason: string; checked_at: number };
+
+const readinessByConnection = new Map<string, ProviderReadiness>();
+
+const READINESS_REASONS: Partial<Record<ProviderError['code'], string>> = {
+  auth_required: 'The Agent’s runtime is installed but not signed in. Sign it in on this computer, then retry.',
+  unsupported: 'The Agent’s runtime is installed but this version cannot serve Botmancers sessions. Update it, then retry.',
+  incompatible_version: 'The Agent’s runtime is installed but this version cannot serve Botmancers sessions. Update it, then retry.',
+};
+
+function recordReadiness(connectionId: string, result: ProviderResult<void>, logFailure = false): ProviderReadiness {
+  const checked_at = Date.now();
+  const readiness: ProviderReadiness = result.ok
+    ? { ok: true, checked_at }
+    : {
+        ok: false, code: result.error.code, cause: result.error.startup?.cause ?? null, checked_at,
+        reason: result.error.startup?.message ?? READINESS_REASONS[result.error.code] ?? PROVIDER_UNAVAILABLE_MESSAGE,
+      };
+  const previous = readinessByConnection.get(connectionId);
+  // Warm probes have no failWith diagnostic. Report only a changed failure.
+  if (logFailure && !result.ok && !readiness.ok && (!previous || previous.ok || previous.code !== readiness.code || previous.cause !== readiness.cause)) {
+    const detail = String(result.error.message ?? '').replace(/[\r\n]+/g, ' ').slice(0, 300);
+    console.error('Session provider is not ready:', `connection=${connectionId} code=${readiness.code} cause=${readiness.cause ?? 'unknown'} message=${detail}`);
+  }
+  readinessByConnection.set(connectionId, readiness);
+  return readiness;
+}
+
+// The last known readiness of the Agent's runtime, or null when it has
+// not been checked (or the Agent has no session provider with a check).
+export function lastProviderReadiness(db: Db, agentId: string): ProviderReadiness | null {
+  const row = db.prepare('SELECT runtime_connection_id FROM bots WHERE id = ?').get(agentId) as { runtime_connection_id: string | null } | undefined;
+  return row?.runtime_connection_id ? readinessByConnection.get(row.runtime_connection_id) ?? null : null;
+}
+
+// Test seam.
+export function resetProviderReadiness(): void {
+  readinessByConnection.clear();
 }
 
 function requireCapability(ctx: AgentContext, capability: SessionProviderCapability): void {
@@ -258,7 +311,8 @@ function failWith(error: ProviderError, fallback: ProviderSessionErrorCode = 'pr
   const detail = String(error.message ?? '').replace(/[\r\n]+/g, ' ').slice(0, 300);
   console.error('Session provider refused a call:', `agent=${agentId ?? 'unknown'} code=${error.code} message=${detail}`);
   if (error.no_output) logNoOutput(agentId, error.code);
-  if (code === 'provider_unavailable') throw new ProviderSessionError(code, PROVIDER_UNAVAILABLE_MESSAGE);
+  // NOT-752: a known startup failure carries its own caller-safe fix.
+  if (code === 'provider_unavailable') throw new ProviderSessionError(code, error.startup?.message ?? PROVIDER_UNAVAILABLE_MESSAGE);
   throw new ProviderSessionError(code, `The session provider refused the call (${error.code}).`);
 }
 
@@ -447,21 +501,37 @@ export interface ProviderCapabilitiesView extends SessionProviderCapabilities {
 // runtime that is not ready simply keeps reporting what it can do now.
 const WARM_TIMEOUT_MS = 10_000;
 
-export async function warmAgentProvider(db: Db, agentId: string, options: { onlyWithSessions?: boolean } = {}): Promise<void> {
+// NOT-752: returns the readiness it observed (also kept for
+// lastProviderReadiness), or null when nothing was checked. A check that
+// outlives WARM_TIMEOUT_MS answers with the last known readiness.
+export async function warmAgentProvider(db: Db, agentId: string, options: { onlyWithSessions?: boolean } = {}): Promise<ProviderReadiness | null> {
   // A listing only needs the probe when a session could take the provider
   // route; it never starts a runtime for an Agent with none.
-  if (options.onlyWithSessions && !db.prepare('SELECT 1 FROM provider_sessions WHERE agent_id = ? LIMIT 1').get(agentId)) return;
+  if (options.onlyWithSessions && !db.prepare('SELECT 1 FROM provider_sessions WHERE agent_id = ? LIMIT 1').get(agentId)) return null;
   let ctx: AgentContext;
   try {
     ctx = agentContext(db, agentId);
   } catch {
-    return;
+    return null;
   }
-  if (!ctx.provider.ready) return;
+  const connectionId = ctx.connection.id;
+  if (!ctx.provider.ready) {
+    // Nothing to check: no earlier answer for this connection still applies.
+    readinessByConnection.delete(connectionId);
+    return null;
+  }
+  let timer: NodeJS.Timeout | null = null;
   try {
-    await ctx.provider.ready(callContext({ deadlineAt: Date.now() + WARM_TIMEOUT_MS }));
+    const check = ctx.provider.ready(callContext({ deadlineAt: Date.now() + WARM_TIMEOUT_MS }))
+      .then(result => recordReadiness(connectionId, result, true));
+    const late = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), WARM_TIMEOUT_MS); timer.unref?.(); });
+    return (await Promise.race([check, late])) ?? readinessByConnection.get(connectionId) ?? null;
   } catch {
-    // Not ready: availability says so from the capabilities it reports.
+    // A provider that throws instead of answering: availability says so
+    // from the capabilities it reports.
+    return readinessByConnection.get(connectionId) ?? null;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

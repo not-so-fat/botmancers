@@ -8,6 +8,8 @@
 // NOT-545: and the session-catalog sync loop
 // (lib/session-sync-refresh): once at start, then every
 // BOTMANCERS_SESSION_SYNC_INTERVAL_MS (0 disables).
+// NOT-752: and one-time core-log diagnostics (lib/startup-diagnostics): the
+// Codex executable in use and any Agent default workspace that is missing.
 export async function register() {
   if (process.env.NEXT_RUNTIME !== 'nodejs') return;
   const { runSlackInServer } = await import('./lib/slack-runtime');
@@ -16,4 +18,10 @@ export async function register() {
   runShareSweeperInServer();
   const { runSessionSyncInServer } = await import('./lib/session-sync-refresh');
   runSessionSyncInServer();
+  try {
+    const [{ logStartupDiagnostics }, { bots }] = await Promise.all([import('./lib/startup-diagnostics'), import('./lib/db')]);
+    logStartupDiagnostics(bots.getAll());
+  } catch (error) {
+    console.error('Startup diagnostics failed:', (error as Error).message);
+  }
 }

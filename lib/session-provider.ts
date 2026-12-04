@@ -244,6 +244,17 @@ export interface ProviderError {
   message: string;
   // See ProviderTurnResult.failure.no_output.
   no_output?: boolean;
+  // NOT-752: the runtime could not start for a known reason. Unlike
+  // `message`, this is Botmancers-worded (a fixed template per cause, no
+  // provider output) and safe to show a caller as the actionable fix.
+  startup?: ProviderStartupFailure;
+}
+
+export type ProviderStartupCause = 'binary_missing' | 'not_executable' | 'spawn_failed' | 'startup_failed' | 'auth_required' | 'unsupported';
+
+export interface ProviderStartupFailure {
+  cause: ProviderStartupCause;
+  message: string;
 }
 
 export type ProviderResult<T> = { ok: true; value: T } | { ok: false; error: ProviderError };
@@ -286,8 +297,8 @@ export function normalizeUsage(raw: unknown): ProviderUsage | null {
   };
 }
 
-export function providerError(code: ProviderErrorCode, message: string): { ok: false; error: ProviderError } {
-  return { ok: false, error: { code, message: message.slice(0, 500) } };
+export function providerError(code: ProviderErrorCode, message: string, startup?: ProviderStartupFailure): { ok: false; error: ProviderError } {
+  return { ok: false, error: { code, message: message.slice(0, 500), ...(startup ? { startup } : {}) } };
 }
 
 export function providerOk<T>(value: T): { ok: true; value: T } {

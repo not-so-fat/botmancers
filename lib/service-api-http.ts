@@ -80,6 +80,7 @@ import {
   capabilitiesView,
   createServiceExchange,
   getServiceAgent,
+  holds,
   getServiceConversation,
   getServiceExchange,
   getServiceSession,
@@ -88,6 +89,7 @@ import {
   listServiceExchanges,
   listServiceSessions,
   warmServiceAgent,
+  warmServiceAgents,
   parseCancelBody,
   parseLimit,
   parseServiceExchangeBody,
@@ -356,11 +358,18 @@ export const serviceOperations = {
 
   listAgents: (principal: Principal, q: ListParams, guard?: ServiceGuard) =>
     serveAs(principal, { operation: 'agents.list', capability: 'agents:read', targetKind: 'agent' },
-      ctx => ok(listServiceAgents(ctx, { cursor: q.cursor, limit: parseLimit(q.limit) })), guard),
+      async ctx => {
+        const limit = parseLimit(q.limit);
+        await warmServiceAgents(ctx);
+        return ok(listServiceAgents(ctx, { cursor: q.cursor, limit }));
+      }, guard),
 
   getAgent: (principal: Principal, agentId: string, guard?: ServiceGuard) =>
     serveAs(principal, { operation: 'agents.read', capability: 'agents:read', targetKind: 'agent', targetRef: agentId, agentId },
-      ctx => ok(getServiceAgent(ctx, agentId)), guard),
+      async ctx => {
+        if (holds(ctx, agentId)) await warmServiceAgents(ctx, [agentId]);
+        return ok(getServiceAgent(ctx, agentId));
+      }, guard),
 
   listSessions: (principal: Principal, agentId: string, q: ListParams & { status: string | null }, guard?: ServiceGuard) =>
     serveAs(principal, { operation: 'sessions.list', capability: 'sessions:read', targetKind: 'agent', targetRef: agentId, agentId },

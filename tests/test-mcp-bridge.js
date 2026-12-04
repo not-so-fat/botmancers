@@ -964,6 +964,63 @@ async function child() {
     check(errorOf(elsewhere)?.code === 'authority_not_allowed', 'fresh_session on any other tool stays refused (authority_not_allowed)');
   }
 
+  section('NOT-752: a runtime that cannot start: provider_unavailable, available: false, recovery; policy refusals unchanged');
+  {
+    const messageAgent = tools.find(t => t.name === 'botmancers_message_agent');
+    const listAgents = tools.find(t => t.name === 'botmancers_list_agents');
+    check(messageAgent._meta['botmancers/errors'].includes('provider_unavailable') && !listAgents.outputSchema.properties.items.items.required.includes('unavailable')
+      && listAgents.outputSchema.properties.items.items.properties.unavailable.properties.code.enum.includes('provider_unavailable'),
+    'contract: message_agent lists provider_unavailable; list_agents items carry an optional unavailable reason');
+    const fakeDirect = require('./support/fake-session-provider.js');
+    const providers = ctx.lib('session-provider.ts');
+    const fs752 = require('fs');
+    fs752.mkdirSync(ctx.workspace, { recursive: true });
+    let down = true;
+    const FIX = 'Codex could not start: no codex executable was found (checked BOTMANCERS_CODEX_BIN, codex on PATH, and on macOS the ChatGPT.app bundle).';
+    const downProvider = (bot, statePath) => providers.registerSessionProvider({ connectionId: bot.runtime_connection_id }, () => {
+      const inner = fakeDirect.createFakeSessionProvider({ statePath, kind: `n752-${bot.id}` });
+      return {
+        ...inner,
+        capabilities: () => (down ? { ...inner.capabilities(), resume: false, start: false, authorities: [] } : inner.capabilities()),
+        ready: async () => (down
+          ? { ok: false, error: { code: 'unavailable', message: 'spawn codex ENOENT RAW-PROVIDER-TEXT-752', startup: { cause: 'binary_missing', message: FIX } } }
+          : { ok: true, value: undefined }),
+      };
+    });
+    const starter = ctx.agent('Starter752', 'codex');
+    const locked = ctx.agent('Locked752', 'codex', { allow_new_sessions: 0 });
+    downProvider(starter, path.join(ctx.providerDir, 'n752-starter.json'));
+    downProvider(locked, path.join(ctx.providerDir, 'n752-locked.json'));
+    const itemOf = async id => {
+      let cursor;
+      for (let i = 0; i < 20; i++) {
+        const page = (await v2call('botmancers_list_agents', cursor ? { cursor, limit: 100 } : { limit: 100 })).data;
+        const hit = page.items.find(item => item.agent_id === id);
+        if (hit || !page.next_cursor) return hit;
+        cursor = page.next_cursor;
+      }
+      return undefined;
+    };
+    const listedDown = await itemOf(starter.id);
+    const listRes = await v2call('botmancers_list_agents', { limit: 100 });
+    conforms('botmancers_list_agents', listRes, 'list_agents with an unavailable agent');
+    check(listedDown && listedDown.available === false && listedDown.unavailable.code === 'provider_unavailable' && listedDown.unavailable.reason === FIX,
+      'list_agents: an agent whose runtime cannot start is available: false, with the cause and fix');
+    const refused = await v2call('botmancers_message_agent', { agent_id: starter.id, content: 'Where is the parser?', idempotency_key: 'n752-1' });
+    const err = errorOf(refused);
+    check(err && err.code === 'provider_unavailable' && err.recovery === 'ask_owner' && err.retryable === true && err.message === FIX
+      && !refused.text.includes('RAW-PROVIDER-TEXT-752'), `message_agent: provider_unavailable with the actionable cause (got ${err ? err.code : 'accepted'})`);
+    const policy = errorOf(await v2call('botmancers_message_agent', { agent_id: locked.id, content: 'Hi', idempotency_key: 'n752-2' }));
+    check(policy && policy.code === 'no_eligible_session', `a genuine policy refusal stays no_eligible_session while the runtime is down (got ${policy ? policy.code : 'accepted'})`);
+    down = false;
+    const listedUp = await itemOf(starter.id);
+    check(listedUp && listedUp.available === true && !('unavailable' in listedUp), 'recovery: list_agents reports the agent available again');
+    const accepted = await v2call('botmancers_message_agent', { agent_id: starter.id, content: 'Where is the parser?', idempotency_key: 'n752-3' });
+    check(!errorOf(accepted) && accepted.data.resolution === 'started', 'recovery: message_agent starts a session as before');
+    const healthyPolicy = errorOf(await v2call('botmancers_message_agent', { agent_id: locked.id, content: 'Hi', idempotency_key: 'n752-4' }));
+    check(healthyPolicy && healthyPolicy.code === 'no_eligible_session', 'healthy runtime: no_eligible_session for the policy refusal, unchanged');
+  }
+
   section('v2 act (exchange): Ask and Continue through the canonical exchange store');
   {
     const before = v2counts();

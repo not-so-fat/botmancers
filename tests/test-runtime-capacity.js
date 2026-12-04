@@ -165,4 +165,67 @@ test('HarnessIcon and TopBarCapacity are wired into Agent shell, not Make it rea
   assert.ok(fs.existsSync(path.join(ROOT, 'public/brand/harness/codex.png')));
 });
 
-console.log(`\n${passed} passed`);
+// NOT-752: the capacity reader starts the same codex as the session runtime,
+// and the CLI's copy of the resolver (botmancers status) agrees with the core.
+async function codexResolution() {
+  const os = require('os');
+  const binary = jiti('../lib/codex-binary.ts');
+  const cli = jiti('../packages/mcp-server/src/provider-binaries.ts');
+  const { readCodexCapacity } = jiti('../lib/capacity/codex.ts');
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'botmancers-codex-capacity-'));
+  try {
+    const exe = (file, mode = 0o755) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, '#!/bin/sh\nexit 0\n');
+      fs.chmodSync(file, mode);
+      return file;
+    };
+    const onPath = exe(path.join(root, 'path', 'codex'));
+    const bundle = exe(path.join(root, 'ChatGPT.app', 'Contents', 'Resources', 'codex-cli', 'bin', 'codex'));
+    const plain = exe(path.join(root, 'plain', 'codex'), 0o644);
+    const override = exe(path.join(root, 'override', 'codex'));
+    const empty = path.join(root, 'empty');
+    fs.mkdirSync(empty);
+    const cases = [
+      ['override beats PATH and the bundle', { PATH: path.dirname(onPath), BOTMANCERS_CODEX_BIN: override }, 'darwin', bundle, { path: override, source: 'override' }],
+      ['PATH beats the bundle; a non-executable codex is skipped', { PATH: `${path.dirname(plain)}:${path.dirname(onPath)}` }, 'darwin', bundle, { path: onPath, source: 'path' }],
+      ['the executable ChatGPT.app bundle on macOS', { PATH: empty }, 'darwin', bundle, { path: bundle, source: 'chatgpt_app' }],
+      ['no bundle fallback off macOS', { PATH: empty }, 'linux', bundle, { path: 'codex', source: 'unresolved' }],
+      ['a non-executable bundle is ignored', { PATH: empty }, 'darwin', plain, { path: 'codex', source: 'unresolved' }],
+    ];
+    for (const [name, env, platform, chatgptAppPath, expected] of cases) {
+      const core = binary.resolveCodexBinary({ env, platform, chatgptAppPath });
+      const status = cli.resolveCodexBinary({ env, platform, chatgptAppPath });
+      assert.deepEqual(core, expected, name);
+      assert.deepEqual(status, core, `${name}: the CLI status resolver agrees with the core`);
+    }
+    passed += 1;
+    console.log('ok - Codex resolution: override > PATH > executable ChatGPT.app bundle (macOS only), identical in core and CLI');
+
+    const spawned = [];
+    const fakeSpawn = command => {
+      spawned.push(command);
+      const { EventEmitter } = require('events');
+      const child = new EventEmitter();
+      child.stdin = { write() { throw new Error('closed'); }, on() {} };
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {};
+      return child;
+    };
+    await readCodexCapacity({ env: { PATH: path.dirname(onPath) }, spawnImpl: fakeSpawn, timeoutMs: 1000 });
+    await readCodexCapacity({ env: { PATH: empty, BOTMANCERS_CODEX_BIN: override }, spawnImpl: fakeSpawn, timeoutMs: 1000 });
+    assert.deepEqual(spawned, [onPath, override]);
+    passed += 1;
+    console.log('ok - the capacity reader spawns the resolved codex (PATH, then BOTMANCERS_CODEX_BIN)');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+codexResolution().then(() => {
+  console.log(`\n${passed} passed`);
+}, error => {
+  console.error(error);
+  process.exit(1);
+});

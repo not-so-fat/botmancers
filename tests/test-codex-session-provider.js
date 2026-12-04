@@ -40,6 +40,8 @@ if (!RESTART) {
 }
 process.env.BOTMANCERS_DB_PATH = DB_PATH;
 process.env.BOTMANCERS_NO_AUTOPROCESS = '1';
+// NOT-752: one service principal for the MCP list_agents/message_agent checks.
+process.env.BOTMANCERS_SERVICE_TOKENS = `codex-test-svc=sha256:${'c'.repeat(64)}`;
 for (const name of Object.keys(process.env)) if (/^AGENT_DECK/.test(name)) delete process.env[name];
 let fetchCalls = 0;
 globalThis.fetch = async () => { fetchCalls++; throw new Error('network disabled in this test'); };
@@ -195,6 +197,132 @@ async function main() {
   const old = runtime(STATE.old);
   const oldReady = await old.ready();
   assert(!oldReady.ok && oldReady.error.code === 'unsupported' && old.capabilities().list === false, 'a Codex without thread/list is unsupported (no terminal fallback)');
+  shutdownAll();
+
+  console.log('\nNOT-752: which codex runs (override > PATH > ChatGPT.app on macOS) and why it did not start');
+  const binary = jiti('../lib/codex-binary.ts');
+  const BIN = path.join(TMP, 'bin');
+  const shim = (file, script = `exec "${process.execPath}" "${FAKE_CODEX}" "$@"`, mode = 0o755) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `#!/bin/sh\n${script}\n`);
+    fs.chmodSync(file, mode);
+    return file;
+  };
+  const pathCodex = shim(path.join(BIN, 'path', 'codex'));
+  const bundleCodex = shim(path.join(BIN, 'ChatGPT.app', 'Contents', 'Resources', 'codex-cli', 'bin', 'codex'));
+  const overrideCodex = shim(path.join(BIN, 'override', 'my-codex'));
+  const plainFile = shim(path.join(BIN, 'plain', 'codex'), 'exit 0', 0o644);
+  const crashing = shim(path.join(BIN, 'crash', 'codex'), 'exit 3');
+  const emptyDir = path.join(BIN, 'empty');
+  fs.mkdirSync(emptyDir, { recursive: true });
+  const R = (env, platform = 'darwin') => binary.resolveCodexBinary({ env, platform, chatgptAppPath: bundleCodex });
+  assert(JSON.stringify(R({ PATH: path.dirname(pathCodex), BOTMANCERS_CODEX_BIN: overrideCodex })) === JSON.stringify({ path: overrideCodex, source: 'override' }),
+    'BOTMANCERS_CODEX_BIN wins over PATH and the bundle');
+  assert(JSON.stringify(R({ PATH: `${emptyDir}:${path.dirname(plainFile)}:${path.dirname(pathCodex)}` })) === JSON.stringify({ path: pathCodex, source: 'path' }),
+    'an executable codex on PATH is next (a non-executable codex on PATH is skipped)');
+  assert(JSON.stringify(R({ PATH: emptyDir })) === JSON.stringify({ path: bundleCodex, source: 'chatgpt_app' }), 'on macOS, the executable ChatGPT.app bundle is the fallback');
+  assert(JSON.stringify(R({ PATH: emptyDir }, 'linux')) === JSON.stringify({ path: 'codex', source: 'unresolved' }),
+    'elsewhere the normal fallback (plain codex) is preserved');
+  assert(JSON.stringify(binary.resolveCodexBinary({ env: { PATH: emptyDir }, platform: 'darwin', chatgptAppPath: plainFile })) === JSON.stringify({ path: 'codex', source: 'unresolved' }),
+    'a bundle that is not executable is not used');
+
+  const codexEnv = (extra) => ({ ...process.env, FAKE_CODEX_STATE: STATE.main, BOTMANCERS_CODEX_BIN: '', ...extra });
+  const resolvedRt = (extra, platform = 'darwin') => {
+    const rt = new codex.CodexRuntime({ env: codexEnv(extra), resolve: { platform, chatgptAppPath: bundleCodex }, runsDir: path.join(TMP, 'runs'), requestTimeoutMs: 10_000 });
+    runtimes.push(rt);
+    return rt;
+  };
+  const viaPathRt = resolvedRt({ PATH: `${path.dirname(pathCodex)}:${process.env.PATH}` });
+  assert((await viaPathRt.ready()).ok && viaPathRt.executable().path === pathCodex && viaPathRt.executable().source === 'path',
+    'the runtime spawns the codex found on PATH');
+  const viaBundleRt = resolvedRt({ PATH: emptyDir });
+  assert((await viaBundleRt.ready()).ok && viaBundleRt.executable().source === 'chatgpt_app' && viaBundleRt.command[0] === bundleCodex,
+    'with nothing on PATH on macOS, the runtime spawns the ChatGPT.app codex');
+  const viaOverrideRt = resolvedRt({ PATH: `${path.dirname(pathCodex)}`, BOTMANCERS_CODEX_BIN: overrideCodex });
+  assert((await viaOverrideRt.ready()).ok && viaOverrideRt.executable().source === 'override', 'BOTMANCERS_CODEX_BIN is what the runtime spawns');
+  shutdownAll();
+
+  const coreLog = [];
+  const realError = console.error;
+  console.error = (...args) => { coreLog.push(args.map(String).join(' ')); };
+  let missingRt, firstTry, secondTry, notExec, crashed, recovered;
+  const installDir = path.join(BIN, 'later');
+  fs.mkdirSync(installDir, { recursive: true });
+  try {
+    missingRt = resolvedRt({ PATH: installDir }, 'linux');
+    firstTry = await missingRt.ready();
+    secondTry = await missingRt.ready();
+    notExec = await resolvedRt({ PATH: emptyDir, BOTMANCERS_CODEX_BIN: plainFile }).ready();
+    crashed = await resolvedRt({ PATH: emptyDir, BOTMANCERS_CODEX_BIN: crashing }).ready();
+    // Codex is installed afterwards: the same runtime starts without a restart.
+    shim(path.join(installDir, 'codex'));
+    recovered = await missingRt.ready();
+  } finally {
+    console.error = realError;
+  }
+  assert(!firstTry.ok && firstTry.error.code === 'unavailable' && firstTry.error.startup?.cause === 'binary_missing'
+    && /no codex executable was found/.test(firstTry.error.startup.message) && /BOTMANCERS_CODEX_BIN/.test(firstTry.error.startup.message)
+    && !firstTry.error.startup.message.includes(TMP), 'a missing executable is binary_missing with an actionable, path-free fix');
+  assert(!notExec.ok && notExec.error.startup?.cause === 'not_executable', 'a configured file that is not executable is not_executable');
+  assert(!crashed.ok && crashed.error.startup?.cause === 'startup_failed' && /codex app-server/.test(crashed.error.startup.message),
+    'a codex that exits before initialize is startup_failed');
+  assert(recovered.ok && missingRt.executable().path === path.join(installDir, 'codex') && missingRt.capabilities().start,
+    'installing codex later recovers the same runtime (re-resolved on the next start)');
+  const missingLines = coreLog.filter(line => line.startsWith('Codex runtime did not start: cause=binary_missing'));
+  assert(missingLines.length === 1 && missingLines[0].includes('executable=codex (not found)') && !secondTry.ok,
+    'the core log names the cause and executable once, not on every retry');
+  assert(coreLog.some(line => line.startsWith('Codex runtime did not start: cause=not_executable') && line.includes(plainFile)),
+    'the core log names the full path of a configured executable');
+  assert(coreLog.some(line => line.startsWith('Codex runtime started again:') && line.includes(path.join(installDir, 'codex'))), 'recovery is logged');
+  const legacyMissing = await runtime(STATE.main, { command: [path.join(TMP, 'no-such-codex')] }).ready();
+  assert(!legacyMissing.ok && legacyMissing.error.startup?.cause === 'binary_missing', 'an explicit command that does not exist is binary_missing');
+  shutdownAll();
+
+  console.log('\nNOT-752: message_agent and list_agents surface a Codex that cannot start');
+  const mcp = jiti('../lib/mcp-bridge-v2.ts');
+  const svc = { kind: 'service', id: 'codex-test-svc' };
+  const tool = async (name, args) => {
+    try {
+      return { data: await mcp.callMcpV2Tool(svc, name, args, { v1Operations: [] }) };
+    } catch (error) {
+      if (error instanceof mcp.McpV2Error) return { error: mcp.mcpV2ErrorBody(error).error };
+      throw error;
+    }
+  };
+  const e2eState = path.join(TMP, 'codex-e2e.json');
+  seedFakeCodex(e2eState, []);
+  const e2eBin = path.join(BIN, 'e2e');
+  fs.mkdirSync(e2eBin, { recursive: true });
+  const e2eRt = new codex.CodexRuntime({
+    env: { ...process.env, FAKE_CODEX_STATE: e2eState, BOTMANCERS_CODEX_BIN: '', PATH: e2eBin },
+    resolve: { platform: 'linux' }, runsDir: path.join(TMP, 'runs'), requestTimeoutMs: 10_000,
+  });
+  runtimes.push(e2eRt);
+  const e2eConnection = dbModule.runtimeConnections.create({ provider: 'codex', label: 'Codex e2e', host: 'This computer' }).id;
+  contract.registerSessionProvider({ connectionId: e2eConnection }, () => codex.createCodexSessionProvider(e2eRt));
+  const starter = agent('Codex starter', e2eConnection, { kind: 'all_provider_sessions' }, { mode: 'read_only', newSessions: true });
+  db.prepare('UPDATE bots SET default_workspace = ? WHERE id = ?').run(ALPHA, starter.id);
+  const listed = async () => (await tool('botmancers_list_agents', {})).data.items.find(item => item.agent_id === starter.id);
+  const silenced = [];
+  const keepError = console.error;
+  console.error = (...args) => { silenced.push(args.map(String).join(' ')); };
+  let down, refused, up, accepted;
+  try {
+    down = await listed();
+    refused = await tool('botmancers_message_agent', { agent_id: starter.id, content: 'Where is the parser?', idempotency_key: 'e2e-1' });
+    shim(path.join(e2eBin, 'codex'));
+    up = await listed();
+    accepted = await tool('botmancers_message_agent', { agent_id: starter.id, content: 'Where is the parser?', idempotency_key: 'e2e-2' });
+  } finally {
+    console.error = keepError;
+  }
+  assert(down && down.available === false && down.unavailable?.code === 'provider_unavailable' && /no codex executable was found/.test(down.unavailable.reason),
+    'list_agents: a Codex that cannot start is available: false, with the cause');
+  assert(refused.error?.code === 'provider_unavailable' && refused.error.recovery === 'ask_owner' && /no codex executable was found/.test(refused.error.message)
+    && !JSON.stringify(refused).includes(TMP), `message_agent: provider_unavailable with the actionable cause, no path (got ${refused.error?.code})`);
+  assert(up && up.available === true && !('unavailable' in up), 'list_agents: available again once codex starts');
+  assert(accepted.data?.resolution === 'started' && accepted.data.pin.authority === 'read_only', 'message_agent: a healthy Codex starts the session as before');
+  assert(silenced.some(line => line.startsWith('Codex runtime did not start: cause=binary_missing')), 'the core log recorded the startup failure');
   shutdownAll();
 
   console.log('\nRegistry: direct Codex Agents, no Agent Deck');

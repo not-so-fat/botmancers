@@ -104,7 +104,7 @@ and the Agent's stored configuration.
 | Step | Tool | Capability | Arguments | Returns |
 | --- | --- | --- | --- | --- |
 | 1 discover | `botmancers_capabilities` | none | none | `contracts_supported`, `mode` (always `granted`), every registered Agent in `agents` with its capabilities, every v2 tool in `operations` (tool, contract, Agents), `limits`, `polling` |
-| 2 discover | `botmancers_list_agents` | `agents:read` | `cursor`, `limit` | `items` (`agent_id`, `name`, `title`, `runtime`, `available`, `capabilities`), `next_cursor`. `available` is a configuration check, not a runtime probe: it is true when the Agent has a runtime connection and a session scope, so a send can still return `agent_unavailable`. |
+| 2 discover | `botmancers_list_agents` | `agents:read` | `cursor`, `limit` | `items` (`agent_id`, `name`, `title`, `runtime`, `available`, `capabilities`, additive `unavailable`), `next_cursor`. `available` is true when the Agent has a runtime connection and a session scope and its runtime's last startup check did not fail (NOT-752: listing checks each runtime connection once, bounded, so a runtime that cannot start, such as a missing `codex` executable, lists as `available: false` with `unavailable: { code: "provider_unavailable", reason }`, and as available again once it starts). A send can still return `agent_unavailable` or `provider_unavailable`. |
 | 3 select | `botmancers_list_sessions` | `sessions:read` | `agent_id`, `status` (`active`, `ended`, `all`), `cursor`, `limit` | `items` (`ref`, recognizable `title`, `status`, `resumable`, `origin`, optional additive `usage`: provider-reported input/output tokens and cost, each with `sum` (null when unreported), `known`/`total`, and `quality` `complete`/`partial`/`unavailable`), `next_cursor` |
 | history | `botmancers_list_conversations` | `conversations:read` | `agent_id`, `cursor`, `limit` | `items` (`conversation_id`, `label`, `participants`, `message_count`), `next_cursor` |
 | history | `botmancers_get_conversation` (v2 path) | `conversations:read` | `conversation_id`, `agent_id`, `cursor`, `limit` | `messages` (redacted, `truncated`), `next_cursor` (older messages), `content_trust: "untrusted"` |
@@ -138,7 +138,9 @@ and the Agent's stored configuration.
   Agent without a session: Botmancers resolves its home session, else its
   newest eligible session, else (policy, default workspace, and
   `sessions:start`) a new read-only one, or answers `workspace_required` /
-  `no_eligible_session`. With `fresh_session: true` (NOT-619) it skips the
+  `no_eligible_session`, or `provider_unavailable` (NOT-752) when the Agent's
+  runtime could not start and that, not a policy or scope, is why no session
+  could take the message. With `fresh_session: true` (NOT-619) it skips the
   home and newest sessions and starts a brand-new read-only session with no
   prior context. `botmancers_pin_session` pins an exact session for
   **Ask from this context** (`action: "ask"`, read-only) or **Resume work
@@ -267,6 +269,7 @@ A rejected call writes nothing. Each tool lists the codes it can return in
 | `action_unavailable` | The runtime cannot do this action on this session. | Choose another action (see `actions`). |
 | `approval_required` | Resume work here needs `approve_write: true`. | Ask the user to approve edits first. |
 | `provider_failed` | The runtime failed the turn (retryable; the pin stays). | Retry later with the same key. |
+| `provider_unavailable` | `botmancers_message_agent` only (NOT-752): the Agent's runtime could not start (for example no `codex` executable was found, it is not executable, its app-server exited, or it is not signed in), so no session could take the message. The message names the cause and the fix; never a path or runtime output (the Botmancers core log has those). `retryable` is true once the owner fixes it. | Tell the owner the message (recovery `ask_owner`); retry with the same key after the fix. |
 | `share_not_found` | No such share of this caller, or its Agent was deleted. | Re-run `botmancers_list_shares`. |
 | `share_expired` | The share is past its `expires_at`. | Create a new share. |
 | `share_revoked` | The share was revoked. | Create a new share. |

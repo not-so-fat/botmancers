@@ -82,6 +82,8 @@ const ERROR_RECOVERY: Record<string, Recovery> = {
   pin_not_found: 'pin_again',
   pin_detached: 'pin_again',
   provider_failed: 'retry_later',
+  // NOT-752: the runtime did not start; the owner fixes it (the message says how).
+  provider_unavailable: 'ask_owner',
   rate_limited: 'retry_later',
   // NOT-517: no exact session context; name the session explicitly.
   session_context_required: 'choose_session',

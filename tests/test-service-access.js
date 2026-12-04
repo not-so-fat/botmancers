@@ -765,7 +765,8 @@ async function main() {
       return bot;
     };
     const closed = nativeAgent('Closed', { mode: 'read_only', newSessions: false, resumeEdits: false });
-    const starter = nativeAgent('Starter', { mode: 'read_only', newSessions: true, resumeEdits: false }, { defaultWorkspace: '/work/a' });
+    const starterWorkspace = process.env.ACCESS_HOME;
+    const starter = nativeAgent('Starter', { mode: 'read_only', newSessions: true, resumeEdits: false }, { defaultWorkspace: starterWorkspace });
     const writer = nativeAgent('Writer', { mode: 'workspace_write', newSessions: false, resumeEdits: true });
     const reader = nativeAgent('Reader', { mode: 'read_only', newSessions: false, resumeEdits: false });
     const sync = async agentId => { let cursor = null; do { cursor = (await ps.syncAgentSessions(raw, agentId, { cursor })).next_cursor; } while (cursor); };
@@ -788,7 +789,7 @@ async function main() {
     const startedMsg = await msgAgent(TOKENS.grok, starter.id, { content: 'Start please', idempotency_key: 'pol-start' });
     const startCall = fake.loadFakeState(STATE).calls.filter(c => c.op === 'startSession').pop();
     assert(startedMsg.status === 202 && startedMsg.json.resolution === 'started' && startedMsg.json.pin.authority === 'read_only'
-      && startCall && startCall.workspace === '/work/a' && startCall.authority === 'read_only' && fake.providerCalls(STATE, 'startSession') === startsBefore + 1,
+      && startCall && startCall.workspace === starterWorkspace && startCall.authority === 'read_only' && fake.providerCalls(STATE, 'startSession') === startsBefore + 1,
     'allow_new_sessions on with a default workspace: a read-only session is started (no sessions:start grant)');
     const startAudit = raw.prepare("SELECT * FROM service_audit_events WHERE operation = 'agents.message.start' ORDER BY id DESC LIMIT 1").get();
     assert(startAudit && startAudit.capability === 'sessions:start' && startAudit.outcome === 'allowed', 'the start is audited with sessions:start');

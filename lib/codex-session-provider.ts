@@ -45,6 +45,7 @@ import path from 'path';
 import { CodexAppServerClient, isUnknownMethod, spawnStdioTransport, type RpcResult, type RpcTransport } from './codex-app-server';
 import { addUsage, execRunFacts, parseCodexJsonl, usageFromBreakdown } from './codex-usage';
 import { workspaceContains } from './agent-registration';
+import { CODEX_BIN_ENV, describeCodexSource, resolveCodexBinary, type CodexBinary, type ResolveCodexOptions } from './codex-binary';
 import { dbPath } from './home';
 import { SESSION_CONTEXT_EXEC_ENV, codexExecMcpArgs, codexThreadMcpConfig, withoutSessionContextEnv } from './session-context-launch';
 import {
@@ -58,6 +59,8 @@ import {
   type ProviderTurnResult,
   type ProviderTurnUsage,
   type MintedLaunchContext,
+  type ProviderStartupCause,
+  type ProviderStartupFailure,
   type SessionAuthority,
   type SessionContextMinter,
   type SessionProvider,
@@ -96,11 +99,41 @@ export interface CodexProbe {
   // Whether the `codex exec` fallback may be selected at all.
   exec_fallback: boolean;
   detail: string;
+  // NOT-752: why a probe that is not ready failed to start Codex, worded
+  // for the caller (no provider output).
+  startup?: ProviderStartupFailure;
+}
+
+// NOT-752: the caller-facing fix for each known startup failure. Fixed
+// text: never a path, never Codex's own output (that goes to the core log).
+const STARTUP_MESSAGES: Record<ProviderStartupCause, string> = {
+  binary_missing: `Codex could not start: no codex executable was found (checked ${CODEX_BIN_ENV}, codex on PATH, and on macOS the ChatGPT.app bundle). `
+    + `Install the Codex CLI or set ${CODEX_BIN_ENV} in the Botmancers core.env, restart Botmancers, then retry.`,
+  not_executable: `Codex could not start: the configured codex file is not executable. Fix its permissions or point ${CODEX_BIN_ENV} at an executable codex, then retry.`,
+  spawn_failed: 'Codex could not start: the codex process could not be launched. The Botmancers core log names the executable and the error; fix it, then retry.',
+  startup_failed: 'Codex could not start: codex app-server exited before it was ready. Run `codex app-server` on this computer to see why (the Botmancers core log names the executable), then retry.',
+  auth_required: 'Codex is installed but not signed in. Run `codex login` on this computer, then retry.',
+  unsupported: 'The installed Codex is too old for Botmancers (its app-server has no thread/list). Update the Codex CLI, then retry.',
+};
+
+export function codexStartupFailure(cause: ProviderStartupCause): ProviderStartupFailure {
+  return { cause, message: STARTUP_MESSAGES[cause] };
+}
+
+// The startup cause of a transport that closed before initialize answered.
+function closedCause(reason: string): ProviderStartupCause {
+  if (/spawn failed: ENOENT/.test(reason)) return 'binary_missing';
+  if (/spawn failed: (EACCES|EPERM)/.test(reason)) return 'not_executable';
+  if (/spawn failed/.test(reason)) return 'spawn_failed';
+  return 'startup_failed';
 }
 
 export interface CodexProviderOptions {
-  // The codex executable and leading args (default: BOTMANCERS_CODEX_BIN or 'codex').
+  // The codex executable and leading args (default: resolveCodexBinary,
+  // re-resolved on every app-server start).
   command?: string[];
+  // Test seam: the platform and ChatGPT.app location the resolver uses.
+  resolve?: Omit<ResolveCodexOptions, 'env'>;
   env?: NodeJS.ProcessEnv;
   // Allow the `codex exec` fallback (default true).
   execFallback?: boolean;
@@ -244,12 +277,29 @@ export class CodexRuntime {
   // NOT-517: the threads the current app-server has loaded, each with the
   // context its load carried (null: loaded without one).
   private loads = new Map<string, MintedLaunchContext | null>();
-  readonly command: string[];
   readonly env: NodeJS.ProcessEnv;
+  // NOT-752: the executable this runtime starts (resolveCodexBinary unless
+  // options.command names one), and the last startup outcome logged.
+  private binary: CodexBinary;
+  private loggedOutcome: string | null = null;
 
   constructor(readonly options: CodexProviderOptions = {}) {
-    this.command = options.command ?? [process.env.BOTMANCERS_CODEX_BIN || 'codex'];
     this.env = options.env ?? process.env;
+    this.binary = this.resolveBinary();
+  }
+
+  private resolveBinary(): CodexBinary {
+    if (this.options.command) return { path: this.options.command[0], source: 'override' };
+    return resolveCodexBinary({ ...this.options.resolve, env: this.env });
+  }
+
+  get command(): string[] {
+    return this.options.command ?? [this.binary.path];
+  }
+
+  // The executable and where it came from (status and diagnostics).
+  executable(): CodexBinary {
+    return { ...this.binary };
   }
 
   get runsDir(): string {
@@ -289,7 +339,23 @@ export class CodexRuntime {
     const probe = await this.connect();
     if (probe.status === 'ready') return providerOk(undefined);
     const code = probe.status === 'auth_required' ? 'auth_required' : probe.status === 'unsupported' ? 'unsupported' : 'unavailable';
-    return providerError(code, probe.detail);
+    return providerError(code, probe.detail, probe.startup);
+  }
+
+  // One core-log line per change of startup outcome (never one per retry),
+  // naming the full executable path so the owner can act on it.
+  private logOutcome(probe: CodexProbe): void {
+    const where = `executable=${this.binary.path} (${describeCodexSource(this.binary.source)})`;
+    const outcome = probe.status === 'ready' ? `ready ${where}` : `${probe.startup?.cause ?? probe.status} ${where}`;
+    if (outcome === this.loggedOutcome) return;
+    const first = this.loggedOutcome === null;
+    this.loggedOutcome = outcome;
+    if (probe.status === 'ready') {
+      if (!first) console.error(`Codex runtime started again: ${where} version=${probe.cli_version ?? 'unknown'}`);
+      return;
+    }
+    const detail = probe.detail.replace(/[\r\n]+/g, ' ').slice(0, 300);
+    console.error(`Codex runtime did not start: cause=${probe.startup?.cause ?? probe.status} ${where} detail=${detail}`);
   }
 
   async connect(): Promise<CodexProbe> {
@@ -309,9 +375,21 @@ export class CodexRuntime {
   }
 
   private async doConnect(): Promise<CodexProbe> {
+    const probe = await this.probeOnce();
+    this.logOutcome(probe);
+    return probe;
+  }
+
+  private async probeOnce(): Promise<CodexProbe> {
+    // NOT-752: re-resolved on every start, so installing Codex (or fixing
+    // BOTMANCERS_CODEX_BIN) recovers without a Botmancers restart.
+    this.binary = this.resolveBinary();
     const version = await this.cliVersion();
-    const fail = (status: CodexProbe['status'], detail: string): CodexProbe => {
-      this.probe = { status, cli_version: version, methods: { ...NO_METHODS }, exec_fallback: false, detail };
+    const fail = (status: CodexProbe['status'], detail: string, cause?: ProviderStartupCause): CodexProbe => {
+      this.probe = {
+        status, cli_version: version, methods: { ...NO_METHODS }, exec_fallback: false, detail,
+        ...(cause ? { startup: codexStartupFailure(cause) } : {}),
+      };
       return this.probe;
     };
     this.client?.close();
@@ -323,8 +401,10 @@ export class CodexRuntime {
     }, { timeoutMs: 20_000 });
     if (!init.ok) {
       client.close();
-      if (version === null) return fail('unavailable', `codex is not installed or did not start (${init.error.message})`);
-      return fail(init.kind === 'rpc' ? 'unsupported' : 'unavailable', `codex ${version}: app-server initialize failed (${init.error.message})`);
+      const cause = init.kind === 'closed' ? closedCause(init.error.message) : 'startup_failed';
+      if (version === null) return fail('unavailable', `codex is not installed or did not start (${init.error.message})`, cause);
+      if (init.kind === 'rpc') return fail('unsupported', `codex ${version}: app-server initialize failed (${init.error.message})`, 'unsupported');
+      return fail('unavailable', `codex ${version}: app-server initialize failed (${init.error.message})`, cause);
     }
     client.notify('initialized');
     const answers = await Promise.all(APP_SERVER_METHODS.map(method => client.request(method, PROBE_PARAMS[method], { timeoutMs: 10_000 })));
@@ -335,12 +415,12 @@ export class CodexRuntime {
     });
     if (!methods['thread/list']) {
       client.close();
-      return fail('unsupported', `codex ${version ?? 'unknown'}: app-server has no thread/list`);
+      return fail('unsupported', `codex ${version ?? 'unknown'}: app-server has no thread/list`, 'unsupported');
     }
     const account = await client.request<{ account?: unknown; requiresOpenaiAuth?: boolean }>('account/read', {}, { timeoutMs: 10_000 });
     if (account.ok && account.result && account.result.account == null && account.result.requiresOpenaiAuth === true) {
       client.close();
-      return fail('auth_required', 'codex is not signed in');
+      return fail('auth_required', 'codex is not signed in', 'auth_required');
     }
     this.attach(client);
     this.probe = {

@@ -32,8 +32,10 @@ actions are still decided elsewhere, by the owner:
 - **The Agent's policy** (Agent Config, `lib/session-pins`). A message to a
   registered Agent starts a new read-only session only when the Agent has no
   session that can take it, its policy allows new sessions, and it has a
-  default workspace; otherwise 409 `no_eligible_session` or
-  `workspace_required`. Resume work here (`POST /api/v0/sessions/{ref}/pins`
+  default workspace (an existing directory on this computer, NOT-752);
+  otherwise 409 `no_eligible_session` or `workspace_required`, or 503
+  `provider_unavailable` when the Agent's runtime could not start and that
+  is why no session could take the message. Resume work here (`POST /api/v0/sessions/{ref}/pins`
   with `action: "resume"`, workspace-write turns in that exact session) runs
   only when the Agent's policy allows resuming with edits and its runtime
   enforces it (else 409 `action_unavailable`).
