@@ -296,7 +296,7 @@ function sourceTargetOf(body: unknown): Partial<AuditTarget> {
   const source = body && typeof body === 'object' ? (body as Record<string, unknown>).source : undefined;
   const ref = source && typeof source === 'object' ? (source as Record<string, unknown>).session_ref : undefined;
   if (typeof ref !== 'string' || ref.length === 0) return {};
-  return { targetRef: ref, agentId: ref.length <= 200 ? sessionOwner(ref) : null };
+  return { targetRef: ref, agentId: ref.length <= 200 ? sessionOwnerOf(ref) : null };
 }
 
 function sessionOwner(ref: string): string | null {

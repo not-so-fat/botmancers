@@ -439,6 +439,8 @@ export interface ServiceSessionView {
   actions: SessionActions;
 }
 
+const DISCOVERED_ASK_REASON = 'Ask exchanges require a Botmancers-launched session. For a discovered session, pin it with action ask and send the question to the pin.';
+
 function sessionView(summary: SessionWithActions): ServiceSessionView {
   const conversation = summary.origin.conversation;
   return {
@@ -468,7 +470,9 @@ function sessionView(summary: SessionWithActions): ServiceSessionView {
       cost_usd: { ...summary.usage.cost_usd },
     },
     home: summary.home,
-    actions: summary.actions,
+    actions: summary.source === 'native' && summary.actions.ask.available
+      ? { ...summary.actions, ask: { available: false, code: 'session_not_resumable', reason: DISCOVERED_ASK_REASON, recovery: 'choose_session' } }
+      : summary.actions,
   };
 }
 
@@ -717,6 +721,11 @@ function bindingOf(ref: string): SessionBinding | undefined {
   return db.prepare('SELECT * FROM session_bindings WHERE id = ?').get(ref) as SessionBinding | undefined;
 }
 
+function discoveredAgentOf(ref: string): string | undefined {
+  const row = db.prepare('SELECT agent_id FROM provider_sessions WHERE id = ? AND binding_id IS NULL').get(ref) as { agent_id: string } | undefined;
+  return row?.agent_id;
+}
+
 // Called inside the transaction that records a mutation, after its rows are
 // written and before it commits: the HTTP boundary appends the allowed audit
 // event here, so a mutation commits only together with its audit event (and
@@ -776,8 +785,7 @@ export function sendServiceSessionMessage(
   if (!binding) {
     // NOT-503: a native session (no binding) is listed but cannot take a
     // session message yet; the grant check still comes first.
-    const native = db.prepare('SELECT agent_id FROM provider_sessions WHERE id = ? AND binding_id IS NULL').get(ref) as { agent_id: string } | undefined;
-    if (native && holds(ctx, native.agent_id)) {
+    if (holds(ctx, discoveredAgentOf(ref))) {
       throw new ServiceApiError('session_not_resumable', 'This session is not reachable through session messages.');
     }
     throw NOT_FOUND.session();
@@ -955,7 +963,16 @@ export function createServiceExchange(
   ctx: ServiceContext, input: ServiceExchangeInput, onCommit?: CommitHook,
 ): { exchange: ServiceExchangeView | ServiceExchangeSummary; created: boolean; dispatched: Promise<void> } {
   const binding = bindingOf(input.sessionRef);
-  if (!binding || (input.sourceAgentId !== null && input.sourceAgentId !== binding.agent_id)) throw NOT_FOUND.session();
+  if (!binding) {
+    if (input.mode === 'ask') {
+      const agentId = discoveredAgentOf(input.sessionRef);
+      if ((input.sourceAgentId === null || input.sourceAgentId === agentId) && holds(ctx, agentId)) {
+        throw new ServiceApiError('session_not_resumable', DISCOVERED_ASK_REASON);
+      }
+    }
+    throw NOT_FOUND.session();
+  }
+  if (input.sourceAgentId !== null && input.sourceAgentId !== binding.agent_id) throw NOT_FOUND.session();
   if (!holds(ctx, binding.agent_id)) throw notGranted('session');
   if (input.mode === 'ask' && (input.destinationAgentId !== null || input.destinationConversationId !== null)) {
     throw new ServiceApiError('destination_invalid', 'An Ask returns to the origin conversation and takes no destination.');

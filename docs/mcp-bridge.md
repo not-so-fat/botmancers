@@ -133,7 +133,10 @@ and the Agent's stored configuration.
   `botmancers_create_exchange` with `mode: "ask"` asks that session a question
   (no destination); with `mode: "continue"` the source session writes a
   bounded handoff packet and the destination Agent starts a fresh session of
-  its own from it.
+  its own from it. These calls require a Botmancers-launched session. A
+  discovered session lists Ask exchange as unavailable. To ask a question
+  there, use `botmancers_pin_session` with `action: "ask"` and send the
+  question with `botmancers_send_to_pin`.
 - **Pin (NOT-507).** `botmancers_message_agent` addresses a registered
   Agent without a session: Botmancers resolves its home session, else its
   newest eligible session, else (policy, default workspace, and

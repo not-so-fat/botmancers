@@ -782,6 +782,27 @@ async function main() {
     const sendToPin = (token, ref, body) => call(http.handleSendToPin, 'POST', `/api/v0/pins/${ref}/messages`, { token, body }, ref);
     const detachPin = (token, ref) => call(http.handleDetachPin, 'POST', `/api/v0/pins/${ref}/detach`, { token, body: {} }, ref);
 
+    const discovered = await api.sessions(TOKENS.grok, reader.id);
+    const detail = await api.session(TOKENS.grok, reader.id, readerRef);
+    const discoveredRow = discovered.json.items.find(s => s.ref === readerRef);
+    assert(discoveredRow?.state.resumable === true && discoveredRow.actions.ask.available === false
+      && discoveredRow.actions.ask.code === 'session_not_resumable' && /pin it with action ask/.test(discoveredRow.actions.ask.reason)
+      && same(detail.json.actions.ask, discoveredRow.actions.ask),
+    'service session list and detail explain how to Ask a discovered session');
+    const askBody = { mode: 'ask', idempotency_key: 'discovered-exchange', source: { session_ref: readerRef }, instruction: 'Question' };
+    const beforeAsk = rowCounts();
+    const ask = await api.createExchange(TOKENS.grok, askBody);
+    const mismatch = await api.createExchange(TOKENS.grok, { ...askBody, source: { session_ref: readerRef, agent_id: writer.id } });
+    const unknown = await api.createExchange(TOKENS.grok, { ...askBody, source: { session_ref: 'unknown-discovered-ref' } });
+    assert(ask.status === 409 && ask.json.error.code === 'session_not_resumable' && /pin it with action ask/.test(ask.json.error.message)
+      && mismatch.status === 404 && mismatch.json.error.code === 'session_not_found'
+      && unknown.status === 404 && unknown.json.error.code === 'session_not_found' && same(rowCounts(), beforeAsk),
+    'Ask exchange refuses a visible discovered session without writes or leaking mismatched references');
+    const askPin = await pinSession(TOKENS.grok, readerRef, { action: 'ask', idempotency_key: 'discovered-ask-pin' });
+    const askTurn = await sendToPin(TOKENS.grok, askPin.json.pin.pin_ref, { content: 'Question', idempotency_key: 'discovered-pin-turn' });
+    assert(askPin.status === 201 && askPin.json.pin.authority === 'read_only' && askTurn.status === 202,
+      'pin Ask still sends a read-only question to the discovered session');
+
     const startsBefore = fake.providerCalls(STATE, 'startSession');
     const closedMsg = await msgAgent(TOKENS.grok, closed.id, { content: 'Anyone there?', idempotency_key: 'pol-closed' });
     assert(closedMsg.status === 409 && closedMsg.json.error.code === 'no_eligible_session' && fake.providerCalls(STATE, 'startSession') === startsBefore,
