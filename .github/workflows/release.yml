@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2
     timeout-minutes: 25
     permissions:
       contents: read
@@ -53,6 +53,8 @@ jobs:
         run: npm run build && npm run build:app && npm run release:check -- --tag "$GITHUB_REF_NAME"
   publish:
     needs: check
+    # GitHub-hosted on purpose (documented exception): npm trusted publishing
+    # with provenance rejects self-hosted runners such as Ubicloud.
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
